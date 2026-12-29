@@ -1117,6 +1117,111 @@ def _build_service_communication_graph(
         clean_node["talks_to_datastores"] = talks_db
         clean_node["talks_to_external"] = talks_ext
         clean_node["called_by"] = called_by
+
+        # Craft a crisp, human-readable 1-2 line responsibility summary (never generic boilerplate!)
+        existing_desc = (clean_node.get("description") or "").strip()
+        is_generic_desc = (
+            not existing_desc
+            or existing_desc.startswith("Encapsulates domain responsibilities")
+            or existing_desc.startswith("Core business service in ")
+            or existing_desc.startswith("Owns ")
+            or existing_desc.endswith("used by application services.")
+            or existing_desc.startswith("External ")
+        )
+        if is_generic_desc:
+            nlow = clean_node["name"].lower()
+            ents_for_node = svc_entities.get(nid, [])
+            # Check if a real class/module docstring exists inside this service
+            real_doc = next(
+                (
+                    e.docstring.strip().splitlines()[0].strip()
+                    for e in ents_for_node
+                    if e.entity_type in ("class", "module")
+                    and e.docstring
+                    and len(e.docstring.strip().splitlines()[0].strip()) >= 24
+                    and not e.docstring.strip().lower().startswith(("auto-generated", "todo"))
+                ),
+                None,
+            )
+            if real_doc:
+                clean_node["description"] = real_doc[:180]
+            else:
+                # Repo-agnostic plain-English role synthesis from observed capabilities & connections
+                db_str = ", ".join(talks_db[:2])
+                ext_str = ", ".join(talks_ext[:2])
+                svc_str = ", ".join(talks_svc[:3])
+                used_str = ", ".join(called_by[:3])
+                if clean_node["zone"] == "edge":
+                    if "nginx" in nlow or clean_node["category"] == "proxy":
+                        clean_node["description"] = "Acts as the front-door reverse proxy, routing browser traffic and API requests to internal services."
+                    else:
+                        clean_node["description"] = f"Provides the user-facing web UI and sends API requests to {svc_str or 'backend services'}."
+                elif clean_node["zone"] == "data":
+                    if "postgres" in nlow or "mysql" in nlow:
+                        clean_node["description"] = f"Primary relational database storing core domain records and state. Accessed by {used_str or 'core services'}."
+                    elif "neo4j" in nlow:
+                        clean_node["description"] = f"Graph database storing entity relationships for multi-hop queries. Used by {used_str or 'graph/search services'}."
+                    elif "redis" in nlow:
+                        clean_node["description"] = f"In-memory store used for fast caching, session state, and task queuing. Connected to {used_str or 'backend & workers'}."
+                    elif "kafka" in nlow or "rabbit" in nlow:
+                        clean_node["description"] = f"Asynchronous event broker decoupling producers from background workers. Used by {used_str or 'event services'}."
+                    elif "s3" in nlow or "storage" in nlow:
+                        clean_node["description"] = f"Object storage bucket holding uploaded files, documents, and media assets. Accessed by {used_str or 'ingestion & storage services'}."
+                    else:
+                        clean_node["description"] = f"Persistent datastore supporting {used_str or 'application services'}."
+                elif clean_node["zone"] == "external":
+                    if "llm" in nlow or "openai" in nlow or "gemini" in nlow or "mistral" in nlow:
+                        clean_node["description"] = f"External AI model API used for reasoning, extraction, embeddings, or response generation. Called by {used_str or 'AI services'}."
+                    elif "stt" in nlow:
+                        clean_node["description"] = f"External speech-to-text API converting live audio streams into text transcripts. Called by {used_str or 'conversation services'}."
+                    elif "tts" in nlow:
+                        clean_node["description"] = f"External text-to-speech API turning AI replies into natural spoken audio. Called by {used_str or 'conversation services'}."
+                    elif "exotel" in nlow or "twilio" in nlow:
+                        clean_node["description"] = f"External telephony gateway handling outbound/inbound phone calls, audio streams, and status webhooks."
+                    elif "whatsapp" in nlow or "gupshup" in nlow:
+                        clean_node["description"] = f"External messaging provider sending WhatsApp templates/links and returning delivery webhooks."
+                    elif "langfuse" in nlow:
+                        clean_node["description"] = f"External LLM observability platform capturing prompts, traces, and latency metrics from {used_str or 'AI services'}."
+                    else:
+                        clean_node["description"] = f"Third-party {clean_node['subtitle']} provider integrated with {used_str or 'core services'}."
+                else:
+                    # Individual application service plain-English summary
+                    if "auth" in nlow:
+                        clean_node["description"] = f"Handles user login, credential/token verification, and access control{f' backed by {db_str}' if db_str else ''}."
+                    elif "ingest" in nlow:
+                        clean_node["description"] = f"Receives and parses incoming files/data, extracts structured records, and hands off indexing work{f' via {db_str}' if db_str else ''}."
+                    elif "discover" in nlow or "search" in nlow:
+                        clean_node["description"] = f"Executes user search and retrieval queries by combining {svc_str or 'index/graph modules'}{f' and {db_str}' if db_str else ''}."
+                    elif "embed" in nlow:
+                        clean_node["description"] = f"Generates vector embeddings for text/media chunks{f' using {ext_str}' if ext_str else ''} and stores them for semantic search."
+                    elif "graph" in nlow:
+                        clean_node["description"] = f"Builds and queries entity relationships in {db_str or 'the graph store'} to connect related domain records."
+                    elif "storage" in nlow:
+                        clean_node["description"] = f"Manages uploading, storing, and fetching raw files and media assets in {db_str or 'object storage'}."
+                    elif "outbox" in nlow:
+                        clean_node["description"] = f"Reliably dispatches persisted outbox events to {db_str or 'the message broker'} and triggers downstream workers."
+                    elif "observab" in nlow:
+                        clean_node["description"] = f"Captures application traces, metrics, and runtime telemetry{f' sent to {ext_str}' if ext_str else ''}."
+                    elif "eval" in nlow:
+                        clean_node["description"] = f"Runs automated quality benchmarks and regression checks across {svc_str or 'core pipelines'}."
+                    elif "llm" in nlow:
+                        clean_node["description"] = f"Wraps prompt construction and model calls to {ext_str or 'external LLM providers'} for structured AI outputs."
+                    elif "conversat" in nlow:
+                        clean_node["description"] = f"Controls multi-turn conversation state and session context{f', coordinating {ext_str}' if ext_str else ''}."
+                    elif "feedback" in nlow:
+                        clean_node["description"] = f"Analyzes completed interactions to extract sentiment/ratings and trigger follow-ups{f' via {ext_str}' if ext_str else ''}."
+                    elif "analytic" in nlow:
+                        clean_node["description"] = f"Aggregates operational metrics, trends, and summary statistics from {db_str or 'persisted records'} for dashboards."
+                    elif "worker" in nlow or "celery" in nlow:
+                        clean_node["description"] = f"Processes background jobs, retries, and scheduled tasks asynchronously{f' via {db_str}' if db_str else ''}."
+                    else:
+                        parts = [f"Owns {clean_node['name'].lower()} business logic"]
+                        if svc_str:
+                            parts.append(f"collaborating with {svc_str}")
+                        if db_str:
+                            parts.append(f"and persisting state in {db_str}")
+                        clean_node["description"] = " ".join(parts) + "."
+
         final_nodes.append(clean_node)
 
     return {

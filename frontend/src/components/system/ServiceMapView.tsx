@@ -426,6 +426,7 @@ function ServiceDiscoveryBoardSvg({
               onClick={() => onSelect(node)}
               className="cursor-pointer"
             >
+              <title>{`${node.name}: ${node.description}`}</title>
               <defs>
                 <clipPath id={clipId}>
                   <rect x={0} y={0} width={w} height={h} rx={10} />
@@ -528,6 +529,8 @@ export function ServiceMapView({
 
   const coreServices = useMemo(() => nodes.filter((n) => n.zone === "core" || n.zone === "edge"), [nodes]);
   const selectedNode = useMemo(() => nodes.find((n) => n.id === selectedId) || null, [nodes, selectedId]);
+  const hoveredNode = useMemo(() => nodes.find((n) => n.id === hoveredId) || null, [nodes, hoveredId]);
+  const activePreviewNode = hoveredNode || selectedNode;
   const projectName = systemModel?.architecture_blueprint?.project_name || "Project";
 
   return (
@@ -672,6 +675,33 @@ export function ServiceMapView({
                     onHover={setHoveredId}
                     onSelect={(node) => setSelectedId(node.id === selectedId ? null : node.id)}
                   />
+
+                  {/* Live Hover Responsibility Preview Strip (instant 1-2 liner on hover!) */}
+                  <div className="border-t border-border bg-secondary/40 px-4 py-2.5 min-h-[52px] flex items-center gap-3 transition-all">
+                    {activePreviewNode ? (
+                      <>
+                        <span
+                          className="h-3 w-3 rounded-full shrink-0"
+                          style={{ backgroundColor: (ACCENTS[activePreviewNode.accent] || ACCENTS.indigo).header }}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-foreground">{activePreviewNode.name}</span>
+                            <span className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                              {activePreviewNode.subtitle}
+                            </span>
+                          </div>
+                          <p className="text-xs text-foreground/85 leading-snug mt-0.5">
+                            {activePreviewNode.description}
+                          </p>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        Hover over any service, database, or external API box above to see a quick 1–2 line summary of what it is responsible for.
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 {/* High-Level "Who Talks to Whom" Summary Matrix */}
@@ -701,12 +731,19 @@ export function ServiceMapView({
                             isActive ? "bg-primary/8" : "hover:bg-secondary/40"
                           }`}
                         >
-                          <div className="sm:w-48 shrink-0 flex items-center gap-2 min-w-0">
-                            <span
-                              className="h-2.5 w-2.5 rounded-full shrink-0"
-                              style={{ backgroundColor: (ACCENTS[svc.accent] || ACCENTS.indigo).header }}
-                            />
-                            <span className="font-semibold text-xs truncate text-foreground">{svc.name}</span>
+                          <div className="sm:w-64 shrink-0 min-w-0">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="h-2.5 w-2.5 rounded-full shrink-0"
+                                style={{ backgroundColor: (ACCENTS[svc.accent] || ACCENTS.indigo).header }}
+                              />
+                              <span className="font-semibold text-xs truncate text-foreground">{svc.name}</span>
+                            </div>
+                            {svc.description && (
+                              <p className="mt-0.5 pl-4.5 text-[11px] text-muted-foreground line-clamp-2 leading-snug">
+                                {svc.description}
+                              </p>
+                            )}
                           </div>
 
                           <ArrowRight className="hidden sm:block h-3.5 w-3.5 text-muted-foreground shrink-0" />
