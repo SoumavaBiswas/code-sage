@@ -850,13 +850,49 @@ def run_curriculum_workflow(db: Session, project: Project, user: User | None = N
         if kind == "business_domain":
             m_names = [m["name"] for m in dom_models[:4]]
             ep_names = [f"{e['http_method']} {e['route_path']}" if e.get("route_path") else e["name"] for e in endpoints[:4]]
+            biz_ctx = (sys_model or {}).get("business_context") or {}
+            purpose_text = (biz_ctx.get("product_purpose") or arch.get("purpose") or "").strip()
+            industry_id = str(dom_industry.get("primary_domain_id") or "ambiguous")
             industry_name = dom_industry.get("primary_domain")
-            industry_desc = dom_industry.get("domain_description")
+            industry_desc = str(dom_industry.get("domain_description") or "").strip()
+
+            # Business-Context & Domain Validation Gate BEFORE rendering Lesson 1:
+            # Never inject geopolitical/off-domain essays or misclassified AI-platform summaries for a business-vertical product!
+            invalid_industry_markers = ("chinese government", "five-year plan", "national agenda", "artificial intelligence act")
+            domain_is_valid = (
+                bool(industry_name)
+                and industry_id not in ("ambiguous", "ai_dev_platform")
+                and bool(industry_desc)
+                and not any(bad in industry_desc.lower() for bad in invalid_industry_markers)
+            )
             industry_note = (
                 f"**Industry Context — {industry_name}:** {industry_desc}\n\n"
-                if industry_name and dom_industry.get("primary_domain_id") != "ambiguous"
+                if domain_is_valid
                 else ""
             )
+
+            # Deployment-boundary-aware summary for Step 1 (explicitly separates deployed services vs in-process modules!)
+            scg = ((sys_model or {}).get("service_map") or {}).get("service_communication_graph") or {}
+            boundaries = scg.get("deployment_boundaries") or {}
+            boundary_lines: list[str] = []
+            if boundaries.get("deployed_services"):
+                boundary_lines.append(f"- **Independently Deployed Services:** {', '.join(boundaries['deployed_services'])}")
+            if boundaries.get("background_workers"):
+                boundary_lines.append(f"- **Background Workers:** {', '.join(boundaries['background_workers'])}")
+            if boundaries.get("application_modules"):
+                boundary_lines.append(f"- **Application Modules (in-process):** {', '.join(boundaries['application_modules'][:8])}")
+            if boundaries.get("internal_components"):
+                boundary_lines.append(f"- **Internal Components:** {', '.join(boundaries['internal_components'][:6])}")
+            if boundaries.get("infrastructure_services"):
+                boundary_lines.append(f"- **Infrastructure Services:** {', '.join(boundaries['infrastructure_services'][:8])}")
+            if boundaries.get("external_systems"):
+                boundary_lines.append(f"- **External Systems:** {', '.join(boundaries['external_systems'][:6])}")
+            boundary_overview = (
+                "\n".join(boundary_lines)
+                if boundary_lines
+                else "\n".join(f"- **{s['name']}** — {s['role']}" for s in arch.get("subsystems", [])[:5])
+            )
+
             steps = [
                 {
                     "step_index": 0,
@@ -865,7 +901,7 @@ def run_curriculum_workflow(db: Session, project: Project, user: User | None = N
                     "narrative": (
                         f"Before we open a single file, let's understand both the **real-world business domain** and the architecture of **{project.name}**.\n\n"
                         f"{industry_note}"
-                        f"{arch.get('purpose', '')}\n\n"
+                        f"{purpose_text}\n\n"
                         + (
                             f"We will introduce each domain term progressively as it becomes relevant—starting with core concepts like **{', '.join(m_names)}** "
                             f"and workflows such as **{', '.join(ep_names[:3])}**."
@@ -876,7 +912,7 @@ def run_curriculum_workflow(db: Session, project: Project, user: User | None = N
                     "diagram": {
                         "kind": "flowchart",
                         "mermaid": state["architecture_mermaid"] if "architecture_mermaid" in locals() else arch.get("mermaid", ""),
-                        "caption": f"High-level system map of {project.name} showing how external callers, core services, and persistent data connect.",
+                        "caption": f"High-level system map of {project.name} showing how external callers, deployed services, and persistent data connect.",
                     },
                     "code_refs": _refs_for([(fp, None, "Main entry point wiring the application together.") for fp in stats["entrypoints"][:1]]),
                     "checkpoint": None,
@@ -884,14 +920,11 @@ def run_curriculum_workflow(db: Session, project: Project, user: User | None = N
                 {
                     "step_index": 1,
                     "step_type": "concept",
-                    "title": "How Responsibilities Are Divided Across the System",
+                    "title": "How Deployment Boundaries & Modules Divide Responsibility",
                     "narrative": (
-                        "When you join an unfamiliar codebase, the biggest shortcut is knowing **where different kinds of decisions live**.\n\n"
-                        + "\n".join(
-                            f"- **{comp['name']}** — {comp['responsibility']}"
-                            for comp in (arch.get("key_components") or [])[:5]
-                        )
-                        + "\n\nNotice how the application keeps request handling, domain workflows, and persistent state separated so each layer can evolve cleanly."
+                        "When you join an unfamiliar codebase, distinguish **what is deployed separately** from **internal code modules inside one process**:\n\n"
+                        f"{boundary_overview}\n\n"
+                        "Knowing this boundary immediately tells you where a network hop happens versus an in-process function call."
                     ),
                     "diagram": None,
                     "code_refs": [],

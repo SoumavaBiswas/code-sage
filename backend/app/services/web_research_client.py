@@ -206,6 +206,11 @@ _OFF_INDUSTRY_HEALTHCARE_MARKERS = (
     "american medical association", "medical news", "news for doctors", "medicare advantage",
     "prior authorization", "ama-assn.org",
 )
+_GEOPOLITICAL_POLICY_MARKERS = (
+    "chinese government", "five-year plan", "state council of", "national agenda",
+    "communist party", "industry in china", "in the united states", "in russia",
+    "geopolitical", "ministry of industry", "national strategy for artificial intelligence",
+)
 _SOFTWARE_COLLISION_MARKERS = (
     "artificial intelligence act", "intelligent agent", "locality-sensitive hashing",
     "in computer science", "message broker", "apache kafka", "software developer",
@@ -242,7 +247,11 @@ def is_relevant_business_source(
     if any(m in head for m in _COMPANY_BIO_MARKERS):
         return False
 
-    # 4. Reject healthcare/medical association collisions on non-healthcare domains (e.g., AMA Concierge Medicine on Hospitality!)
+    # 4. Reject country-specific geopolitical / government policy essays that aren't general industry definitions
+    if any(m in head for m in _GEOPOLITICAL_POLICY_MARKERS):
+        return False
+
+    # 5. Reject healthcare/medical association collisions on non-healthcare domains (e.g., AMA Concierge Medicine on Hospitality!)
     if domain_id and domain_id != "healthcare":
         if any(m in head for m in _OFF_INDUSTRY_HEALTHCARE_MARKERS):
             return False

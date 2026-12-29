@@ -375,6 +375,10 @@ def trigger_domain_web_research(
         default=None,
         description="Optional explicit external business domain id (e.g. real_estate, finance, hospitality, healthcare, insurance, ecommerce, logistics)",
     ),
+    sync_lessons: bool = Query(
+        default=True,
+        description="Regenerate project curriculum lessons so Lesson 1 and domain references reflect the newly validated domain",
+    ),
     project: Project = Depends(get_user_project),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -388,6 +392,9 @@ def trigger_domain_web_research(
         db.add(project)
         db.commit()
     model = get_project_system_model(refresh=True, project=project, current_user=current_user, db=db)
+    if sync_lessons:
+        from app.services.workflows.curriculum_workflow import run_curriculum_workflow
+        run_curriculum_workflow(db, project, user=current_user)
     return model.get("domain_intelligence") or {"industry": {}, "industry_workflows": [], "concepts": [], "total_concepts": 0, "research_metadata": {}}
 
 

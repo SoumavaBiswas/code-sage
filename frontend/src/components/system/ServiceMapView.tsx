@@ -30,6 +30,10 @@ interface ServiceCommNode {
   subtitle: string;
   zone: "edge" | "core" | "data" | "external";
   category: string;
+  boundary_category?: "deployed_service" | "background_worker" | "application_module" | "internal_component" | "infrastructure_service" | "external_system";
+  boundary_label?: string;
+  parent_deployed_service?: string | null;
+  deployment_evidence?: string;
   accent: string;
   icon: string;
   description: string;
@@ -39,6 +43,15 @@ interface ServiceCommNode {
   talks_to_external: string[];
   called_by: string[];
 }
+
+const BOUNDARY_BADGE_STYLES: Record<string, string> = {
+  deployed_service: "border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+  background_worker: "border-teal-500/35 bg-teal-500/10 text-teal-700 dark:text-teal-300",
+  application_module: "border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
+  internal_component: "border-slate-500/35 bg-slate-500/10 text-slate-700 dark:text-slate-300",
+  infrastructure_service: "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  external_system: "border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+};
 
 interface ServiceCommEdge {
   source: string;
@@ -122,6 +135,7 @@ function compactList(items: string[], maxChars = 22): string {
 function ServiceDiscoveryBoardSvg({
   nodes,
   edges,
+  deploymentBoundaries,
   boardLight,
   projectName,
   selectedId,
@@ -131,6 +145,7 @@ function ServiceDiscoveryBoardSvg({
 }: {
   nodes: ServiceCommNode[];
   edges: ServiceCommEdge[];
+  deploymentBoundaries?: any;
   boardLight: boolean;
   projectName: string;
   selectedId: string | null;
@@ -216,10 +231,15 @@ function ServiceDiscoveryBoardSvg({
       curX += zw + COL_GAP;
     };
 
-    placeColumn("edge", "EDGE & CLIENT", edgeNodes, SIDE_H, "#f8fbff", "#0f172a", "#dbeafe", "#1e3a5f", 1);
-    placeColumn("core", "INDIVIDUAL SERVICES", coreNodes, CORE_H, "#f8fafc", "#111827", "#e2e8f0", "#1f2937", coreCols);
-    placeColumn("data", "DATABASES & BROKERS", dataNodes, SIDE_H, "#f0fdf4", "#0a1f18", "#bbf7d0", "#14532d", 1);
-    placeColumn("external", "EXTERNAL APIs", extNodes, SIDE_H, "#faf8ff", "#17112b", "#e9d5ff", "#3b2366", 1);
+    const isMultiDeployed = Boolean(deploymentBoundaries?.is_multi_service_deployment);
+    const coreZoneTitle = isMultiDeployed
+      ? "INDEPENDENTLY DEPLOYED SERVICES"
+      : `${(deploymentBoundaries?.primary_backend_label || "BACKEND APPLICATION").replace(/`/g, "").toUpperCase()} — MODULES & WORKERS`;
+
+    placeColumn("edge", "DEPLOYED EDGE & CLIENT", edgeNodes, SIDE_H, "#f8fbff", "#0f172a", "#dbeafe", "#1e3a5f", 1);
+    placeColumn("core", coreZoneTitle, coreNodes, CORE_H, "#f8fafc", "#111827", "#cbd5e1", "#334155", coreCols);
+    placeColumn("data", "INFRASTRUCTURE SERVICES", dataNodes, SIDE_H, "#f0fdf4", "#0a1f18", "#bbf7d0", "#14532d", 1);
+    placeColumn("external", "EXTERNAL SYSTEMS", extNodes, SIDE_H, "#faf8ff", "#17112b", "#e9d5ff", "#3b2366", 1);
 
     const svgW = Math.max(920, curX - COL_GAP + OUTER_X);
     const svgH = TOP_Y + zoneH + 26;
@@ -453,8 +473,11 @@ function ServiceDiscoveryBoardSvg({
               <text x={30} y={16.5} fill="#ffffff" fontSize="11" fontWeight="700">
                 {node.name.length > 21 ? `${node.name.slice(0, 20)}…` : node.name}
               </text>
-              <text x={30} y={29} fill="rgba(255,255,255,0.85)" fontSize="8.1" fontWeight="500">
-                {(node.subtitle || "").length > 26 ? `${node.subtitle.slice(0, 25)}…` : node.subtitle}
+              <text x={30} y={29} fill="rgba(255,255,255,0.88)" fontSize="8.1" fontWeight="600">
+                {(() => {
+                  const sub = node.boundary_label ? `${node.boundary_label}` : node.subtitle || "";
+                  return sub.length > 26 ? `${sub.slice(0, 25)}…` : sub;
+                })()}
               </text>
 
               {shownLines.map((ln, lIdx) => {
@@ -664,10 +687,36 @@ export function ServiceMapView({
                 className="space-y-5 origin-top-left transition-transform duration-150"
                 style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
               >
+                {/* 6-Category Deployment Boundary Truth Bar (Never confuses Python modules with microservices!) */}
+                {commGraph?.deployment_boundaries && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-secondary/25 px-3.5 py-2.5 text-[11px]">
+                    <span className="font-bold uppercase tracking-wider text-[10px] text-muted-foreground mr-1">
+                      Deployment Boundaries ({commGraph.deployment_boundaries.evidence_source}):
+                    </span>
+                    {[
+                      { k: "deployed_services", label: "Deployed Services", style: BOUNDARY_BADGE_STYLES.deployed_service },
+                      { k: "background_workers", label: "Background Workers", style: BOUNDARY_BADGE_STYLES.background_worker },
+                      { k: "application_modules", label: "App Modules (in-process)", style: BOUNDARY_BADGE_STYLES.application_module },
+                      { k: "internal_components", label: "Internal Components", style: BOUNDARY_BADGE_STYLES.internal_component },
+                      { k: "infrastructure_services", label: "Infra Services", style: BOUNDARY_BADGE_STYLES.infrastructure_service },
+                      { k: "external_systems", label: "External Systems", style: BOUNDARY_BADGE_STYLES.external_system },
+                    ].map((cat) => {
+                      const cnt = (commGraph.deployment_boundaries[cat.k] || []).length;
+                      if (!cnt) return null;
+                      return (
+                        <span key={cat.k} className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium ${cat.style}`}>
+                          {cnt} {cat.label}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <div className="rounded-xl border border-border shadow-sm overflow-hidden">
                   <ServiceDiscoveryBoardSvg
                     nodes={nodes}
                     edges={edges}
+                    deploymentBoundaries={commGraph?.deployment_boundaries}
                     boardLight={boardLight}
                     projectName={projectName}
                     selectedId={selectedId}
@@ -677,7 +726,7 @@ export function ServiceMapView({
                   />
 
                   {/* Live Hover Responsibility Preview Strip (instant 1-2 liner on hover!) */}
-                  <div className="border-t border-border bg-secondary/40 px-4 py-2.5 min-h-[52px] flex items-center gap-3 transition-all">
+                  <div className="border-t border-border bg-secondary/40 px-4 py-2.5 min-h-[54px] flex items-center gap-3 transition-all">
                     {activePreviewNode ? (
                       <>
                         <span
@@ -687,9 +736,16 @@ export function ServiceMapView({
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-xs font-bold text-foreground">{activePreviewNode.name}</span>
-                            <span className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                              {activePreviewNode.subtitle}
-                            </span>
+                            {activePreviewNode.boundary_label && (
+                              <span className={`rounded border px-1.5 py-0 text-[10px] font-semibold ${BOUNDARY_BADGE_STYLES[activePreviewNode.boundary_category || "application_module"] || ""}`}>
+                                {activePreviewNode.boundary_label}
+                              </span>
+                            )}
+                            {activePreviewNode.parent_deployed_service && (
+                              <span className="text-[10px] text-muted-foreground">
+                                Runs inside {activePreviewNode.parent_deployed_service.replace(/`/g, "")}
+                              </span>
+                            )}
                           </div>
                           <p className="text-xs text-foreground/85 leading-snug mt-0.5">
                             {activePreviewNode.description}
@@ -698,7 +754,7 @@ export function ServiceMapView({
                       </>
                     ) : (
                       <p className="text-xs text-muted-foreground">
-                        Hover over any service, database, or external API box above to see a quick 1–2 line summary of what it is responsible for.
+                        Hover over any deployed service, in-process module, infrastructure container, or external system above to see what it is responsible for.
                       </p>
                     )}
                   </div>
@@ -731,16 +787,21 @@ export function ServiceMapView({
                             isActive ? "bg-primary/8" : "hover:bg-secondary/40"
                           }`}
                         >
-                          <div className="sm:w-64 shrink-0 min-w-0">
-                            <div className="flex items-center gap-2 min-w-0">
+                          <div className="sm:w-72 shrink-0 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                               <span
                                 className="h-2.5 w-2.5 rounded-full shrink-0"
                                 style={{ backgroundColor: (ACCENTS[svc.accent] || ACCENTS.indigo).header }}
                               />
                               <span className="font-semibold text-xs truncate text-foreground">{svc.name}</span>
+                              {svc.boundary_label && (
+                                <span className={`rounded border px-1.5 py-0 text-[9px] font-semibold ${BOUNDARY_BADGE_STYLES[svc.boundary_category || "application_module"] || ""}`}>
+                                  {svc.boundary_label}
+                                </span>
+                              )}
                             </div>
                             {svc.description && (
-                              <p className="mt-0.5 pl-4.5 text-[11px] text-muted-foreground line-clamp-2 leading-snug">
+                              <p className="mt-0.5 pl-4 text-[11px] text-muted-foreground line-clamp-2 leading-snug">
                                 {svc.description}
                               </p>
                             )}
@@ -797,10 +858,22 @@ export function ServiceMapView({
             <aside className="w-full sm:w-80 lg:w-96 shrink-0 border-l border-border bg-card overflow-y-auto p-4 space-y-4 shadow-xl">
               <div className="flex items-start justify-between gap-2 border-b border-border pb-3">
                 <div>
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-primary">
-                    {selectedNode.subtitle}
-                  </span>
-                  <h3 className="text-sm font-bold mt-0.5">{selectedNode.name}</h3>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className={`rounded border px-1.5 py-0 text-[10px] font-bold uppercase tracking-wider ${BOUNDARY_BADGE_STYLES[selectedNode.boundary_category || "application_module"] || "text-primary"}`}>
+                      {selectedNode.boundary_label || selectedNode.subtitle}
+                    </span>
+                  </div>
+                  <h3 className="text-sm font-bold mt-1">{selectedNode.name}</h3>
+                  {selectedNode.parent_deployed_service && (
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      Runs inside: <strong>{selectedNode.parent_deployed_service.replace(/`/g, "")}</strong>
+                    </p>
+                  )}
+                  {selectedNode.deployment_evidence && (
+                    <p className="text-[10px] text-muted-foreground mt-0.5">
+                      Boundary evidence: {selectedNode.deployment_evidence.replace(/`/g, "")}
+                    </p>
+                  )}
                 </div>
                 <button type="button" onClick={() => setSelectedId(null)} className="rounded-lg p-1 text-muted-foreground hover:bg-secondary">
                   <X className="h-4 w-4" />

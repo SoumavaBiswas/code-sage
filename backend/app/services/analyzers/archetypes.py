@@ -108,17 +108,43 @@ def classify_system_archetype(
         and any(seg in f"/{e.file_path.lower()}" for seg in ("/components/", "/pages/", "/hooks/", "/store/", "/app/", "/src/ui/", "/views/"))
     )
 
-    # Runtime compose / k8s app services (excluding infra datastores/brokers/proxies)
-    infra_keywords = ("postgres", "mysql", "mongo", "redis", "kafka", "zookeeper", "rabbit", "nats", "nginx", "caddy", "traefik", "minio", "prometheus", "grafana", "jaeger")
-    compose_app_services = [
-        s for s in infra.get("compose_services", [])
+    # Strict deployment-boundary classification of Compose / K8s containers:
+    # NEVER count databases, vector DBs, brokers, proxies, LLM proxies, observability, one-shot init/eval jobs,
+    # frontend apps, or background workers as "multiple backend microservices"!
+    infra_keywords = (
+        "postgres", "mysql", "mariadb", "mongo", "redis", "valkey", "memcached",
+        "kafka", "zookeeper", "redpanda", "rabbit", "nats", "pulsar",
+        "nginx", "caddy", "traefik", "envoy", "haproxy",
+        "minio", "s3", "localstack", "neo4j", "chromadb", "chroma", "qdrant", "weaviate", "milvus", "pinecone",
+        "elasticsearch", "opensearch", "clickhouse", "duckdb",
+        "prometheus", "grafana", "jaeger", "tempo", "loki", "otel", "langfuse",
+        "litellm", "ollama", "vllm", "mailhog", "pgadmin", "adminer", "flower", "keycloak", "vault", "consul", "etcd",
+    )
+    oneshot_or_aux_keywords = ("-init", "_init", "init", "migrate", "migration", "seed", "setup", "eval", "benchmark")
+    worker_keywords = ("worker", "beat", "scheduler", "consumer")
+    frontend_container_keywords = ("frontend", "web", "ui", "portal", "client", "storefront")
+
+    compose_services = infra.get("compose_services", [])
+    compose_backend_services = [
+        s for s in compose_services
         if not any(k in f"{s['name']} {s.get('image', '')}".lower() for k in infra_keywords)
-        and "worker" not in s["name"].lower()
-        and "beat" not in s["name"].lower()
+        and not any(k in s["name"].lower() for k in oneshot_or_aux_keywords)
+        and not any(k in s["name"].lower() for k in worker_keywords)
+        and not any(k in s["name"].lower() for k in frontend_container_keywords)
     ]
-    k8s_deployments = infra.get("k8s_deployments", [])
+    compose_worker_services = [
+        s for s in compose_services
+        if any(k in s["name"].lower() for k in worker_keywords)
+        and not any(k in f"{s['name']} {s.get('image', '')}".lower() for k in infra_keywords)
+    ]
+    k8s_deployments = [
+        d for d in infra.get("k8s_deployments", [])
+        if d.get("kind") in ("Deployment", "StatefulSet")
+        and not any(k in d.get("name", "").lower() for k in infra_keywords + oneshot_or_aux_keywords + worker_keywords + frontend_container_keywords)
+    ]
 
     # Detect independent service directories (e.g., services/auth, services/orders, services/billing)
+    # Require >= 3 separate top-level service folders under services/ | microservices/ | apps/
     service_dirs = {
         e.file_path.split("/")[1]
         for e in code_ents
@@ -132,13 +158,14 @@ def classify_system_archetype(
     has_data_ml = bool(all_frameworks & DATA_ML_FRAMEWORKS) or bool(pipeline_ents) or any(
         k in e.file_path.lower() for e in code_ents[:150] for k in ("/dags/", "/pipelines/", "/etl/", "/dbt/", "/training/", "/features/", "/notebooks/")
     )
-    has_messaging = bool(all_frameworks & MESSAGING_FRAMEWORKS) or len(workers_and_events) >= 2
+    has_messaging = bool(all_frameworks & MESSAGING_FRAMEWORKS) or len(workers_and_events) >= 2 or bool(compose_worker_services)
     has_broker = bool(all_frameworks & {"Apache Kafka", "RabbitMQ", "NATS", "MassTransit"}) or any(
         any(b in f"{s['name']} {s.get('image', '')}".lower() for b in ("kafka", "rabbit", "nats"))
-        for s in infra.get("compose_services", [])
+        for s in compose_services
     )
     has_cli = bool(all_frameworks & CLI_FRAMEWORKS) or len(cli_ents) >= 1
-    has_multi_service_topology = len(compose_app_services) >= 3 or len(service_dirs) >= 3 or len(k8s_deployments) >= 3
+    # Microservices requires genuine multi-backend deployment boundaries (2+ distinct backend containers/K8s deployments OR 3+ service_dirs)!
+    has_multi_service_topology = len(compose_backend_services) >= 2 or len(service_dirs) >= 3 or len(k8s_deployments) >= 2
 
     traits = {
         "has_frontend": has_frontend,
@@ -155,8 +182,10 @@ def classify_system_archetype(
     signals: list[str] = []
     if len(repos) > 1:
         signals.append(f"{len(repos)} interconnected repositories discovered")
-    if compose_app_services:
-        signals.append(f"{len(compose_app_services)} containerized app service(s) in Compose")
+    if compose_backend_services:
+        signals.append(f"{len(compose_backend_services)} independently deployed backend service(s) in Compose ({', '.join(s['name'] for s in compose_backend_services[:4])})")
+    if compose_worker_services:
+        signals.append(f"{len(compose_worker_services)} background worker container(s) ({', '.join(s['name'] for s in compose_worker_services[:3])})")
     if service_dirs:
         signals.append(f"{len(service_dirs)} service directories ({', '.join(sorted(service_dirs)[:4])})")
     if endpoints:
@@ -206,12 +235,17 @@ def classify_system_archetype(
             traits=traits,
         )
 
-    # 4. Event-Driven Distributed System (explicit message broker + event producers/consumers)
-    if has_broker and (len(workers_and_events) >= 2 or has_multi_service_topology):
+    # 4. Event-Driven System (explicit message broker + event producers/consumers)
+    if has_broker and (len(workers_and_events) >= 2 or has_multi_service_topology or bool(compose_worker_services)):
+        ed_label = (
+            "Event-Driven Distributed System"
+            if has_multi_service_topology
+            else "Modular Monolith with Event-Driven Workers"
+        )
         return SystemArchetype(
             archetype_id="event_driven_system",
-            display_label="Event-Driven Distributed System",
-            summary="An asynchronous, message-brokered system where producers and consumers coordinate domain workflows through events, streams, or durable queues.",
+            display_label=ed_label,
+            summary="An asynchronous, message-brokered system where producers and background workers coordinate domain workflows through events, streams, or durable queues.",
             primary_paradigm="event_driven",
             evidence_signals=signals,
             traits=traits,

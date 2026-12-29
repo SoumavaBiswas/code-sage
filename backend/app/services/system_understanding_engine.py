@@ -511,13 +511,22 @@ def _build_service_ecosystem_map(
     # 1. Runtime services from docker-compose.yml (VERIFIED)
     for svc in infra.get("compose_services", []):
         img_str = f"{svc['name']} {svc['image']}".lower()
+        sname_low = svc["name"].lower()
         kind = (
             "datastore"
-            if any(k in img_str for k in ("postgres", "redis", "mongo", "neo4j", "mysql", "clickhouse", "duckdb", "elastic", "qdrant", "minio"))
+            if any(k in img_str for k in ("postgres", "redis", "mongo", "neo4j", "mysql", "clickhouse", "duckdb", "elastic", "qdrant", "chroma", "weaviate", "milvus", "minio", "s3"))
             else (
                 "broker"
                 if any(k in img_str for k in ("kafka", "rabbit", "nats", "pulsar", "redpanda"))
-                else ("proxy" if any(k in img_str for k in ("nginx", "caddy", "traefik", "envoy")) else "service")
+                else (
+                    "proxy"
+                    if any(k in img_str for k in ("nginx", "caddy", "traefik", "envoy", "litellm", "langfuse"))
+                    else (
+                        "worker"
+                        if any(k in sname_low for k in ("worker", "beat", "consumer", "scheduler"))
+                        else "service"
+                    )
+                )
             )
         )
         _add_node(svc["name"], kind, f"Containerized {kind} ({svc['image'] or 'custom build'}) declared in `{svc['source_file']}`.", svc["repo"])
@@ -750,7 +759,8 @@ def _build_service_communication_graph(
         if has_nginx:
             _add_edge("edge_nginx", "edge_frontend", "Serves UI", "service")
 
-    # 2. Datastores & Brokers (deduplicated cleanly!)
+    # 2. Infrastructure Services: Datastores, Vector DBs, Brokers & Self-Hosted Proxies (deduplicated cleanly!)
+    compose_names_low = {s["name"].lower() for s in infra.get("compose_services", [])}
     all_infra_tokens = " ".join(
         [f"{n['id']} {n['name']} {n['kind']}".lower() for n in base_nodes]
         + [k.lower() for k in (infra.get("detected_infra_tech") or {}).keys()]
@@ -761,16 +771,26 @@ def _build_service_communication_graph(
         ("data_mysql", "MySQL", "Relational DB", "datastore", "blue", "db", ("mysql", "pymysql")),
         ("data_mongo", "MongoDB", "Document DB", "datastore", "emerald", "db", ("mongo", "mongodb", "mongoose")),
         ("data_neo4j", "Neo4j Graph DB", "Graph Database", "datastore", "teal", "db", ("neo4j",)),
+        ("data_chroma", "ChromaDB", "Vector Database", "datastore", "teal", "db", ("chromadb", "chroma")),
+        ("data_qdrant", "Qdrant", "Vector Database", "datastore", "teal", "db", ("qdrant",)),
         ("data_redis", "Redis", "Cache & Broker", "broker", "red", "broker", ("redis",)),
         ("data_kafka", "Apache Kafka", "Event Streaming", "broker", "red", "broker", ("kafka", "redpanda")),
         ("data_rabbitmq", "RabbitMQ", "Message Broker", "broker", "red", "broker", ("rabbitmq", "amqp")),
         ("data_s3", "Object Storage (S3)", "Files & Media", "datastore", "amber", "db", ("minio", "aws sdk", "boto3", "s3")),
+        ("data_litellm", "LiteLLM Proxy", "Model Gateway Container", "proxy", "cyan", "proxy", ("litellm",)),
     ]
     active_datastores: dict[str, tuple[str, ...]] = {}
     for did, dname, dsub, dcat, dacc, dicon, kws in datastore_specs:
+        # Only add LiteLLM Proxy as infra container when declared in docker-compose/k8s (not just library import)
+        if did == "data_litellm" and "litellm" not in compose_names_low:
+            continue
         if any(re.search(rf"\b{re.escape(kw)}\b", all_infra_tokens) for kw in kws):
             _add_node(did, dname, dsub, "data", dcat, dacc, dicon, f"{dsub} used by application services.")
             active_datastores[did] = kws
+    # If Langfuse is self-hosted in docker-compose.yml, place it under Infrastructure Services (not External Systems)!
+    if "langfuse" in compose_names_low:
+        _add_node("data_langfuse", "Langfuse", "Self-Hosted Observability", "data", "proxy", "cyan", "proxy", "Self-hosted LLM observability container declared in docker-compose.yml.")
+        active_datastores["data_langfuse"] = ("langfuse",)
 
     # 3. External APIs & Third-Party Providers (strictly excluding mock/factory/stub files!)
     adapter_text = " ".join(
@@ -810,6 +830,8 @@ def _build_service_communication_graph(
         ("ext_stripe", "Stripe API", "Payments API", "indigo", ("stripe",)),
     ]
     for eid, ename, esub, eacc, kws in external_specs:
+        if eid == "ext_langfuse" and "data_langfuse" in active_datastores:
+            continue
         if any(re.search(rf"(?:^|[/_\-\s\.]){re.escape(kw)}(?:$|[/_\-\s\.])", adapter_text) for kw in kws):
             _add_node(eid, ename, esub, "external", "external_api", eacc, "cloud", f"External {esub} integration.")
             active_externals[eid] = kws
@@ -897,12 +919,12 @@ def _build_service_communication_graph(
                 nodes_by_id[existing_in_dir]["_match_paths"].append(cdir_low)
                 continue
 
-            # Humanize cleanly: "Ingestion Module" -> "Ingestion Service", "Llm Module" -> "LLM Service"
-            pretty = re.sub(r"\s+Module$", " Service", cname).replace("Llm ", "LLM ").replace("Api ", "API ")
+            # Humanize cleanly WITHOUT falsely calling in-process Python modules "Microservices"
+            pretty = re.sub(r"\s+Module$", "", cname).replace("Llm", "LLM").replace("Rag", "RAG").replace("Api ", "API ")
             if pretty == "API Layer":
                 pretty = "API Routes"
             if pretty == "Background Workers":
-                pretty = "Celery / Async Workers" if "data_redis" in active_datastores else "Background Workers"
+                pretty = "Celery Worker" if "data_redis" in active_datastores else "Background Worker"
 
             sid = f"svc_{_slug(pretty)}"
             if sid in nodes_by_id:
@@ -1086,11 +1108,62 @@ def _build_service_communication_graph(
             if s_id in nodes_by_id and t_id in nodes_by_id:
                 _add_edge(s_id, t_id, be.get("mechanism", "calls"), "service", be.get("confidence_status") == "verified")
 
-    # 6. Compute explicit high-level summary lists on every node ("Talks to Services / DB / External API")
+    # 6. Compute explicit 6-category Deployment Boundaries + high-level summary lists on every node
+    compose_svcs = infra.get("compose_services", [])
+    infra_kw = (
+        "postgres", "mysql", "mongo", "redis", "kafka", "zookeeper", "rabbit", "nats",
+        "nginx", "caddy", "traefik", "minio", "s3", "neo4j", "chroma", "qdrant", "weaviate",
+        "milvus", "elastic", "prometheus", "grafana", "jaeger", "langfuse", "litellm", "ollama",
+    )
+    worker_kw = ("worker", "beat", "scheduler", "consumer")
+    fe_kw = ("frontend", "web", "ui", "portal", "client")
+    oneshot_kw = ("-init", "_init", "init", "migrate", "seed", "eval")
+
+    deployed_be_containers = [
+        s["name"] for s in compose_svcs
+        if not any(k in f"{s['name']} {s.get('image', '')}".lower() for k in infra_kw)
+        and not any(k in s["name"].lower() for k in worker_kw + fe_kw + oneshot_kw)
+    ]
+    deployed_fe_containers = [s["name"] for s in compose_svcs if any(k in s["name"].lower() for k in fe_kw)]
+    deployed_worker_containers = [s["name"] for s in compose_svcs if any(k in s["name"].lower() for k in worker_kw) and not any(k in f"{s['name']} {s.get('image', '')}".lower() for k in infra_kw)]
+
+    is_multi_deployed = len(repos) > 1 or len(deployed_be_containers) >= 2
+    primary_backend_label = (
+        f"Backend App (`{deployed_be_containers[0]}` container)"
+        if deployed_be_containers
+        else "Single Backend Application Process"
+    )
+    boundary_evidence_src = (
+        "multi-repository workspace"
+        if len(repos) > 1
+        else ("docker-compose.yml" if compose_svcs else ("Kubernetes manifests" if infra.get("k8s_deployments") else "single-process codebase"))
+    )
+
+    internal_comp_hints = ("api routes", "outbox", "storage", "observab", "llm", "cache", "tools", "eval")
+
+    BOUNDARY_LABELS = {
+        "deployed_service": "Deployed Service",
+        "background_worker": "Background Worker",
+        "application_module": "Application Module",
+        "internal_component": "Internal Component",
+        "infrastructure_service": "Infrastructure Service",
+        "external_system": "External System",
+    }
+
+    boundaries_summary: dict[str, list[str]] = {
+        "deployed_services": [],
+        "background_workers": [],
+        "application_modules": [],
+        "internal_components": [],
+        "infrastructure_services": [],
+        "external_systems": [],
+    }
+    if not is_multi_deployed and deployed_be_containers:
+        boundaries_summary["deployed_services"].append(f"Backend ({deployed_be_containers[0]})")
+
     final_edges = list(edge_map.values())
     final_nodes: list[dict[str, Any]] = []
     for nid, n in nodes_by_id.items():
-        # Skip orphan non-core nodes with 0 connections if we already have plenty of connected nodes
         talks_svc: list[str] = []
         talks_db: list[str] = []
         talks_ext: list[str] = []
@@ -1118,7 +1191,56 @@ def _build_service_communication_graph(
         clean_node["talks_to_external"] = talks_ext
         clean_node["called_by"] = called_by
 
-        # Craft a crisp, human-readable 1-2 line responsibility summary (never generic boilerplate!)
+        # Strict 6-category deployment boundary classification (NEVER conflate Python modules with microservices!)
+        nlow = clean_node["name"].lower()
+        if clean_node["zone"] == "data" or clean_node["category"] == "proxy":
+            bcat = "infrastructure_service"
+            parent_svc = None
+            b_ev = "docker-compose.yml" if compose_svcs else "Detected infrastructure"
+            boundaries_summary["infrastructure_services"].append(clean_node["name"])
+        elif clean_node["zone"] == "external":
+            bcat = "external_system"
+            parent_svc = None
+            b_ev = "Third-party external API"
+            boundaries_summary["external_systems"].append(clean_node["name"])
+        elif clean_node["category"] == "frontend":
+            bcat = "deployed_service" if (deployed_fe_containers or len(repos) > 1) else "application_module"
+            parent_svc = None if bcat == "deployed_service" else primary_backend_label
+            b_ev = f"docker-compose.yml ({deployed_fe_containers[0]})" if deployed_fe_containers else "Frontend app"
+            (boundaries_summary["deployed_services"] if bcat == "deployed_service" else boundaries_summary["application_modules"]).append(clean_node["name"])
+        elif clean_node["category"] == "worker" or any(k in nlow for k in ("celery", "worker")):
+            if deployed_worker_containers or len(repos) > 1:
+                bcat = "background_worker"
+                parent_svc = None
+                b_ev = f"docker-compose.yml ({deployed_worker_containers[0]})" if deployed_worker_containers else "Independent worker repo"
+                boundaries_summary["background_workers"].append(clean_node["name"])
+            else:
+                bcat = "internal_component"
+                parent_svc = primary_backend_label
+                b_ev = f"In-process async module inside {primary_backend_label}"
+                boundaries_summary["internal_components"].append(clean_node["name"])
+        elif is_multi_deployed:
+            bcat = "deployed_service"
+            parent_svc = None
+            b_ev = "Independent repository" if len(repos) > 1 else "docker-compose.yml"
+            boundaries_summary["deployed_services"].append(clean_node["name"])
+        elif any(h in nlow for h in internal_comp_hints):
+            bcat = "internal_component"
+            parent_svc = primary_backend_label
+            b_ev = f"In-process component inside {primary_backend_label}"
+            boundaries_summary["internal_components"].append(clean_node["name"])
+        else:
+            bcat = "application_module"
+            parent_svc = primary_backend_label
+            b_ev = f"In-process module inside {primary_backend_label}"
+            boundaries_summary["application_modules"].append(clean_node["name"])
+
+        clean_node["boundary_category"] = bcat
+        clean_node["boundary_label"] = BOUNDARY_LABELS[bcat]
+        clean_node["parent_deployed_service"] = parent_svc
+        clean_node["deployment_evidence"] = b_ev
+
+        # Craft a crisp, human-readable 1-2 line responsibility summary (never generic boilerplate or unrelated DTO docstrings!)
         existing_desc = (clean_node.get("description") or "").strip()
         is_generic_desc = (
             not existing_desc
@@ -1129,17 +1251,19 @@ def _build_service_communication_graph(
             or existing_desc.startswith("External ")
         )
         if is_generic_desc:
-            nlow = clean_node["name"].lower()
             ents_for_node = svc_entities.get(nid, [])
-            # Check if a real class/module docstring exists inside this service
+            node_stem = re.sub(r"\s+(service|module|routes|component)$", "", nlow).strip()
+            # Only adopt a docstring when the class name actually matches this service/module (not a helper DTO!)
             real_doc = next(
                 (
                     e.docstring.strip().splitlines()[0].strip()
                     for e in ents_for_node
-                    if e.entity_type in ("class", "module")
+                    if e.entity_type == "class"
                     and e.docstring
+                    and node_stem
+                    and node_stem in e.name.lower()
                     and len(e.docstring.strip().splitlines()[0].strip()) >= 24
-                    and not e.docstring.strip().lower().startswith(("auto-generated", "todo"))
+                    and not e.docstring.strip().lower().startswith(("auto-generated", "todo", "represents a single"))
                 ),
                 None,
             )
@@ -1165,6 +1289,12 @@ def _build_service_communication_graph(
                         clean_node["description"] = f"In-memory store used for fast caching, session state, and task queuing. Connected to {used_str or 'backend & workers'}."
                     elif "kafka" in nlow or "rabbit" in nlow:
                         clean_node["description"] = f"Asynchronous event broker decoupling producers from background workers. Used by {used_str or 'event services'}."
+                    elif "chroma" in nlow or "qdrant" in nlow:
+                        clean_node["description"] = f"Vector database storing document/chunk embeddings for semantic retrieval. Used by {used_str or 'RAG & search modules'}."
+                    elif "litellm" in nlow:
+                        clean_node["description"] = f"Self-hosted LLM gateway routing model requests across configured providers. Used by {used_str or 'AI modules'}."
+                    elif "langfuse" in nlow:
+                        clean_node["description"] = f"Self-hosted LLM observability server capturing prompts, traces, and evals from {used_str or 'AI modules'}."
                     elif "s3" in nlow or "storage" in nlow:
                         clean_node["description"] = f"Object storage bucket holding uploaded files, documents, and media assets. Accessed by {used_str or 'ingestion & storage services'}."
                     else:
@@ -1212,6 +1342,20 @@ def _build_service_communication_graph(
                         clean_node["description"] = f"Analyzes completed interactions to extract sentiment/ratings and trigger follow-ups{f' via {ext_str}' if ext_str else ''}."
                     elif "analytic" in nlow:
                         clean_node["description"] = f"Aggregates operational metrics, trends, and summary statistics from {db_str or 'persisted records'} for dashboards."
+                    elif "chat" in nlow:
+                        clean_node["description"] = f"Handles conversational chat turns, streaming responses, and rate limiting{f' backed by {db_str}' if db_str else ''}."
+                    elif "document" in nlow:
+                        clean_node["description"] = f"Manages document upload validation, deduplication, status tracking, and ingestion handoff{f' in {db_str}' if db_str else ''}."
+                    elif "memory" in nlow:
+                        clean_node["description"] = f"Extracts, stores, and retrieves persistent user memory across conversations{f' in {db_str}' if db_str else ''}."
+                    elif "agent" in nlow:
+                        clean_node["description"] = f"Orchestrates multi-step agent reasoning, tool selection, and state checkpoints{f' using {svc_str}' if svc_str else ''}."
+                    elif nlow == "rag" or "rag " in nlow:
+                        clean_node["description"] = f"Performs retrieval-augmented search over indexed chunks{f' in {db_str}' if db_str else ''} to ground LLM answers."
+                    elif "tool" in nlow:
+                        clean_node["description"] = f"Provides callable agent tools and external utility integrations invoked during reasoning turns."
+                    elif "cache" in nlow:
+                        clean_node["description"] = f"Manages fast in-memory caching and rate-limit counters{f' backed by {db_str}' if db_str else ''}."
                     elif "worker" in nlow or "celery" in nlow:
                         clean_node["description"] = f"Processes background jobs, retries, and scheduled tasks asynchronously{f' via {db_str}' if db_str else ''}."
                     else:
@@ -1227,6 +1371,12 @@ def _build_service_communication_graph(
     return {
         "nodes": final_nodes,
         "edges": final_edges,
+        "deployment_boundaries": {
+            **boundaries_summary,
+            "is_multi_service_deployment": is_multi_deployed,
+            "primary_backend_label": primary_backend_label,
+            "evidence_source": boundary_evidence_src,
+        },
     }
 
 
