@@ -4,8 +4,9 @@ import React, { useEffect, useId, useState } from "react";
 import { useTheme } from "@/components/ThemeProvider";
 
 /**
- * Normalize minor Mermaid v10->v11 syntax quirks (e.g. invalid `field` ER attribute key)
- * so cached or LLM-generated diagrams render cleanly without triggering Mermaid syntax errors.
+ * Normalize Mermaid v10->v11 syntax quirks (invalid `field` ER attribute keys,
+ * reserved sequenceDiagram keywords like `create`/`destroy`/`end`/`loop`/`note` used as participant IDs)
+ * so cached, stored, or LLM-generated diagrams render cleanly without syntax errors.
  */
 function sanitizeMermaidChart(raw: string): string {
   const trimmed = (raw || "").trim();
@@ -28,6 +29,44 @@ function sanitizeMermaidChart(raw: string): string {
         return line;
       })
       .join("\n");
+  }
+
+  if (trimmed.startsWith("sequenceDiagram")) {
+    // Remap all participant/actor IDs to keyword-proof P0, P1, ... aliases
+    const aliasMap = new Map<string, string>();
+    const getSafeId = (id: string) => {
+      const k = id.trim();
+      if (!aliasMap.has(k)) {
+        aliasMap.set(k, `P${aliasMap.size}`);
+      }
+      return aliasMap.get(k)!;
+    };
+
+    const lines = trimmed.split("\n");
+    const rewritten: string[] = [];
+    for (const line of lines) {
+      // participant <id> as <label>  OR  participant <id>
+      const pMatch = line.match(/^(\s*)(participant|actor)\s+([^\s:]+)(?:\s+as\s+(.+))?\s*$/);
+      if (pMatch) {
+        const [, indent, kind, rawId, rawLabel] = pMatch;
+        const safeId = getSafeId(rawId);
+        const label = (rawLabel || rawId).trim().replace(/[;#]/g, " ");
+        rewritten.push(`${indent}${kind} ${safeId} as ${label}`);
+        continue;
+      }
+      // Edge line: <src><arrow><dst>: <msg>
+      const eMatch = line.match(/^(\s*)([^\s\-><:]+)\s*(--?>>?[-+]?|--?x|--?\)|->|-->)\s*([^\s:]+)\s*:\s*(.*)$/);
+      if (eMatch) {
+        const [, indent, src, arrow, dst, msg] = eMatch;
+        const sId = aliasMap.get(src.trim()) || getSafeId(src);
+        const dId = aliasMap.get(dst.trim()) || getSafeId(dst);
+        const cleanMsg = msg.replace(/[;#]/g, " ");
+        rewritten.push(`${indent}${sId}${arrow}${dId}: ${cleanMsg}`);
+        continue;
+      }
+      rewritten.push(line);
+    }
+    return rewritten.join("\n");
   }
 
   return trimmed;

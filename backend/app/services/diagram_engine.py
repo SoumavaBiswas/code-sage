@@ -161,7 +161,10 @@ def build_state_diagram(enum_entities: list[Any]) -> tuple[str | None, str | Non
         return None, None
 
     def _sid(v: str) -> str:
-        return re.sub(r"[^A-Za-z0-9_]", "_", v).strip("_") or "state"
+        s = re.sub(r"[^A-Za-z0-9_]", "_", v).strip("_") or "state"
+        if s.lower() in {"end", "note", "state", "direction", "class", "style", "fork", "join", "choice", "as"}:
+            return f"state_{s}"
+        return s
 
     # Separate happy-path states from terminal failure/cancel states
     terminal_fail = [v for v in raw_vals if any(k in v.lower() for k in ("fail", "error", "cancel", "reject", "timeout", "aborted", "no_answer"))]
@@ -190,28 +193,38 @@ def build_state_diagram(enum_entities: list[Any]) -> tuple[str | None, str | Non
 def build_sequence_diagram(
     seq_edges: list[tuple[str, str, str]],
 ) -> str | None:
-    """Build a clean Mermaid `sequenceDiagram` from verified interaction triples (src, dst, label)."""
+    """Build a clean Mermaid `sequenceDiagram` from verified interaction triples (src, dst, label).
+
+    Uses deterministic keyword-safe participant IDs (`P0`, `P1`, ...) so function names like
+    `create`, `destroy`, `end`, `loop`, `note`, `opt`, `box`, `link`, or `break` NEVER collide
+    with Mermaid v11 reserved sequenceDiagram lexer keywords.
+    """
     if not seq_edges:
         return None
 
-    def _pid(raw: str) -> str:
-        return re.sub(r"[^A-Za-z0-9_]", "_", raw)[:30] or "Actor"
-
     lines = ["sequenceDiagram"]
-    seen_p: set[str] = set()
+    id_map: dict[str, str] = {}
+
+    def _get_pid(raw: str) -> str:
+        key = (raw or "Actor").strip()
+        if key not in id_map:
+            pid = f"P{len(id_map)}"
+            id_map[key] = pid
+            lbl = _safe_label(key, 30) or pid
+            lines.append(f"    participant {pid} as {lbl}")
+        return id_map[key]
+
+    # Register all participants in appearance order first
     for src, dst, _ in seq_edges:
-        for p in (src, dst):
-            pid = _pid(p)
-            if pid not in seen_p:
-                seen_p.add(pid)
-                lines.append(f"    participant {pid} as {_safe_label(p, 30)}")
+        _get_pid(src)
+        _get_pid(dst)
 
     for idx, (src, dst, lbl) in enumerate(seq_edges):
         arrow = "->>+" if idx == 0 else "->>"
-        lines.append(f"    {_pid(src)}{arrow}{_pid(dst)}: {_safe_label(lbl, 42)}")
+        lines.append(f"    {_get_pid(src)}{arrow}{_get_pid(dst)}: {_safe_label(lbl, 42)}")
 
     first_src, first_dst, _ = seq_edges[0]
-    lines.append(f"    {_pid(first_dst)}-->>-{_pid(first_src)}: Response / Result")
+    lines.append(f"    {_get_pid(first_dst)}-->>-{_get_pid(first_src)}: Response / Result")
     return "\n".join(lines)
 
 
