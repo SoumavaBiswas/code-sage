@@ -340,6 +340,7 @@ def get_project_system_model(
         and (existing["domain_intelligence"].get("research_metadata") is not None)
         and existing.get("architecture_blueprint")
         and (existing["architecture_blueprint"].get("flow_board") is not None)
+        and ((existing.get("service_map") or {}).get("service_communication_graph") is not None)
         and not refresh
     ):
         return existing

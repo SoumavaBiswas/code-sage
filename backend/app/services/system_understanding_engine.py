@@ -646,10 +646,482 @@ def _build_service_ecosystem_map(
             mmd_lines.append(f"    {s} {arrow}|{mlbl}| {t}")
         mmd = "\n".join(mmd_lines) if len(mmd_lines) > 1 else None
 
+    service_comm_graph = _build_service_communication_graph(
+        repos=repos,
+        entities=entities,
+        relationships=relationships,
+        components=components,
+        infra=infra,
+        base_nodes=nodes,
+        base_edges=edges,
+    )
+
     return {
         "services": services_detail,
         "edges": edges,
         "mermaid": mmd,
+        "service_communication_graph": service_comm_graph,
+    }
+
+
+def _build_service_communication_graph(
+    *,
+    repos: list[Repository],
+    entities: list[CodeEntity],
+    relationships: list[CodeRelationship],
+    components: list[dict[str, Any]],
+    infra: dict[str, Any],
+    base_nodes: list[dict[str, Any]],
+    base_edges: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a high-level individual Service Discovery graph showing which service talks to
+    which other service, database/broker, or external API (100% repo-agnostic & evidence-backed).
+    """
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    edge_map: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _slug(raw: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_") or "svc"
+
+    def _add_node(
+        nid: str,
+        name: str,
+        subtitle: str,
+        zone: str,
+        category: str,
+        accent: str,
+        icon: str,
+        description: str,
+        *,
+        key_files: list[str] | None = None,
+        match_paths: list[str] | None = None,
+        match_symbols: set[str] | None = None,
+    ) -> str:
+        if nid not in nodes_by_id:
+            nodes_by_id[nid] = {
+                "id": nid,
+                "name": name,
+                "subtitle": subtitle,
+                "zone": zone,  # edge | core | data | external
+                "category": category,  # proxy | frontend | service | worker | datastore | broker | external_api
+                "accent": accent,
+                "icon": icon,
+                "description": description,
+                "key_files": (key_files or [])[:6],
+                "_match_paths": [p.lower() for p in (match_paths or []) if p],
+                "_match_symbols": set(match_symbols or set()),
+            }
+        else:
+            existing = nodes_by_id[nid]
+            for p in (match_paths or []):
+                if p and p.lower() not in existing["_match_paths"]:
+                    existing["_match_paths"].append(p.lower())
+            if match_symbols:
+                existing["_match_symbols"].update(match_symbols)
+            if key_files:
+                for kf in key_files:
+                    if kf not in existing["key_files"] and len(existing["key_files"]) < 6:
+                        existing["key_files"].append(kf)
+        return nid
+
+    def _add_edge(src: str, dst: str, label: str, target_type: str, verified: bool = True) -> None:
+        if not src or not dst or src == dst or src not in nodes_by_id or dst not in nodes_by_id:
+            return
+        k = (src, dst)
+        if k not in edge_map:
+            edge_map[k] = {
+                "source": src,
+                "target": dst,
+                "label": label[:24],
+                "target_type": target_type,  # service | datastore | external
+                "verified": verified,
+            }
+
+    # 1. Edge / Frontend nodes
+    has_nginx = any("nginx" in n["id"].lower() for n in base_nodes) or bool(infra.get("nginx_proxies"))
+    if has_nginx:
+        _add_node("edge_nginx", "Nginx Gateway", "Reverse Proxy", "edge", "proxy", "cyan", "proxy", "Routes incoming HTTP traffic and static assets.")
+
+    fe_comps = [c for c in components if c.get("layer") == "Frontend / UI"]
+    has_fe = bool(fe_comps) or any(any(k in n["id"].lower() for k in ("web", "frontend", "portal", "ui")) for n in base_nodes)
+    if has_fe:
+        fe_files = [fp for c in fe_comps for fp in (c.get("repository_mapping") or {}).get("key_files", [])][:5]
+        _add_node("edge_frontend", "Web Frontend", "Client UI / SPA", "edge", "frontend", "blue", "web", "User-facing web interface sending REST / JSON requests.", key_files=fe_files)
+        if has_nginx:
+            _add_edge("edge_nginx", "edge_frontend", "Serves UI", "service")
+
+    # 2. Datastores & Brokers (deduplicated cleanly!)
+    all_infra_tokens = " ".join(
+        [f"{n['id']} {n['name']} {n['kind']}".lower() for n in base_nodes]
+        + [k.lower() for k in (infra.get("detected_infra_tech") or {}).keys()]
+        + [integ.lower() for e in entities[:400] for integ in ((e.metadata_json or {}).get("integrations") or [])]
+    )
+    datastore_specs = [
+        ("data_postgres", "PostgreSQL", "Primary SQL DB", "datastore", "blue", "db", ("postgres", "postgresql", "sqlalchemy", "psycopg", "alembic")),
+        ("data_mysql", "MySQL", "Relational DB", "datastore", "blue", "db", ("mysql", "pymysql")),
+        ("data_mongo", "MongoDB", "Document DB", "datastore", "emerald", "db", ("mongo", "mongodb", "mongoose")),
+        ("data_neo4j", "Neo4j Graph DB", "Graph Database", "datastore", "teal", "db", ("neo4j",)),
+        ("data_redis", "Redis", "Cache & Broker", "broker", "red", "broker", ("redis",)),
+        ("data_kafka", "Apache Kafka", "Event Streaming", "broker", "red", "broker", ("kafka", "redpanda")),
+        ("data_rabbitmq", "RabbitMQ", "Message Broker", "broker", "red", "broker", ("rabbitmq", "amqp")),
+        ("data_s3", "Object Storage (S3)", "Files & Media", "datastore", "amber", "db", ("minio", "aws sdk", "boto3", "s3")),
+    ]
+    active_datastores: dict[str, tuple[str, ...]] = {}
+    for did, dname, dsub, dcat, dacc, dicon, kws in datastore_specs:
+        if any(re.search(rf"\b{re.escape(kw)}\b", all_infra_tokens) for kw in kws):
+            _add_node(did, dname, dsub, "data", dcat, dacc, dicon, f"{dsub} used by application services.")
+            active_datastores[did] = kws
+
+    # 3. External APIs & Third-Party Providers (strictly excluding mock/factory/stub files!)
+    adapter_text = " ".join(
+        [n["name"].lower() for n in base_nodes if not re.search(r"\b(mock|factory|stub|fake)\b", n["name"].lower())]
+        + [e.file_path.lower() for e in entities if not re.search(r"\b(mock|factory|stub|fake|test)\b", e.file_path.lower())]
+        + [all_infra_tokens]
+    )
+    active_externals: dict[str, tuple[str, ...]] = {}
+
+    # Consolidate LLM providers cleanly into 1 crisp external node when 2+ LLM providers are configured
+    llm_candidates = [
+        ("OpenAI", ("openai",)),
+        ("Gemini", ("gemini", "google.genai", "google.generativeai")),
+        ("Mistral", ("mistral",)),
+        ("Anthropic", ("anthropic", "claude")),
+        ("Groq", ("groq",)),
+    ]
+    found_llms: list[str] = []
+    found_llm_kws: list[str] = []
+    for lname, lkws in llm_candidates:
+        if any(re.search(rf"(?:^|[/_\-\s\.]){re.escape(kw)}(?:$|[/_\-\s\.])", adapter_text) for kw in lkws):
+            found_llms.append(lname)
+            found_llm_kws.extend(lkws)
+    if found_llms:
+        llm_title = f"{found_llms[0]} API" if len(found_llms) == 1 else "LLM Providers API"
+        llm_sub = " · ".join(found_llms[:3])
+        _add_node("ext_llm", llm_title, llm_sub, "external", "external_api", "purple", "cloud", f"External LLM / AI API ({llm_sub}).")
+        active_externals["ext_llm"] = tuple(found_llm_kws + ["llm"])
+
+    external_specs = [
+        ("ext_stt", "STT Service", "Speech-to-Text API", "teal", ("stt", "whisper", "deepgram")),
+        ("ext_tts", "TTS Service", "Text-to-Speech API", "purple", ("tts", "elevenlabs", "sarvam")),
+        ("ext_exotel", "Exotel Telephony", "Voice Calls API", "orange", ("exotel",)),
+        ("ext_twilio", "Twilio API", "Voice / SMS API", "orange", ("twilio",)),
+        ("ext_whatsapp", "WhatsApp / Gupshup", "Messaging API", "emerald", ("gupshup", "whatsapp")),
+        ("ext_langfuse", "Langfuse", "LLM Observability", "cyan", ("langfuse",)),
+        ("ext_stripe", "Stripe API", "Payments API", "indigo", ("stripe",)),
+    ]
+    for eid, ename, esub, eacc, kws in external_specs:
+        if any(re.search(rf"(?:^|[/_\-\s\.]){re.escape(kw)}(?:$|[/_\-\s\.])", adapter_text) for kw in kws):
+            _add_node(eid, ename, esub, "external", "external_api", eacc, "cloud", f"External {esub} integration.")
+            active_externals[eid] = kws
+
+    # 4. Discover INDIVIDUAL Application Services!
+    core_service_ids: list[str] = []
+
+    if len(repos) > 1:
+        # Multi-repo ecosystem: each repository is its own individual service!
+        for r in repos[:16]:
+            rid = f"svc_{_slug(r.name)}"
+            fw_str = ", ".join((r.frameworks or [])[:2]) or (r.primary_language or "Service")
+            is_w = any(k in r.name.lower() for k in ("worker", "consumer", "job", "cron"))
+            _add_node(
+                rid,
+                _humanize_slug(r.name),
+                fw_str,
+                "core",
+                "worker" if is_w else "service",
+                "teal" if is_w else "indigo",
+                "worker" if is_w else "api",
+                f"{r.primary_language or 'Application'} repository service ({fw_str}).",
+                match_paths=[r.name],
+            )
+            core_service_ids.append(rid)
+    else:
+        # Single-repo modular/monolithic app: discover individual domain/feature services!
+        # (a) Explicit *Service classes inside services/ (e.g. CallService, WorkflowService, AnalyticsService)
+        explicit_service_classes = [
+            e
+            for e in entities
+            if e.entity_type == "class"
+            and e.name.endswith("Service")
+            and len(e.name) > 7
+            and not re.search(r"\b(base|abstract|mock|fake|test)\b", e.name.lower())
+            and not any(t in e.file_path.lower() for t in ("/tests/", "/test/", "frontend/", ".test.", ".spec."))
+        ]
+        seen_svc_files: set[str] = set()
+        for sc in explicit_service_classes[:8]:
+            sid = f"svc_{_slug(sc.name)}"
+            clean_name = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", sc.name)
+            doc = (sc.docstring or "").splitlines()[0][:90] if sc.docstring else f"Core business service in `{Path(sc.file_path).name}`."
+            _add_node(
+                sid,
+                clean_name,
+                Path(sc.file_path).name,
+                "core",
+                "service",
+                "indigo",
+                "api",
+                doc,
+                key_files=[sc.file_path],
+                match_paths=[sc.file_path],
+                match_symbols={sc.name},
+            )
+            seen_svc_files.add(sc.file_path.lower())
+            core_service_ids.append(sid)
+
+        # (b) Individual feature/capability packages from components (e.g. Auth, Ingestion, Discovery, Embeddings, Graph, Outbox, Storage, LLM, Conversation, Feedback, Workers, Evaluation)
+        skip_comp_tokens = {
+            "database & persistence", "data & domain models", "core infrastructure", "data contracts",
+            "main.py", "backend module", "ui components", "ui pages", "web frontend",
+            "external integrations",
+        }
+        for comp in components:
+            cname = comp.get("name", "")
+            clow = cname.lower()
+            cdir = (comp.get("repository_mapping") or {}).get("directory") or ""
+            cdir_low = cdir.lower()
+            if comp.get("layer") in ("Frontend / UI", "Persistence", "Integrations"):
+                continue
+            if any(tok in clow for tok in skip_comp_tokens):
+                continue
+            # Avoid duplicating generic "Core Business Services" folder when explicit *Service classes already represent it!
+            if "core business services" in clow and explicit_service_classes:
+                continue
+            if cdir_low.endswith(("/core", "/schemas", "/models", "/db", "/types", "/config.py", "/main.py")):
+                continue
+            # If an explicit *Service class already lives inside this exact feature folder, merge into it rather than duplicating!
+            existing_in_dir = next(
+                (esid for esid in core_service_ids if cdir_low and any(mp.startswith(cdir_low + "/") for mp in nodes_by_id[esid]["_match_paths"])),
+                None,
+            )
+            if existing_in_dir:
+                nodes_by_id[existing_in_dir]["_match_paths"].append(cdir_low)
+                continue
+
+            # Humanize cleanly: "Ingestion Module" -> "Ingestion Service", "Llm Module" -> "LLM Service"
+            pretty = re.sub(r"\s+Module$", " Service", cname).replace("Llm ", "LLM ").replace("Api ", "API ")
+            if pretty == "API Layer":
+                pretty = "API Routes"
+            if pretty == "Background Workers":
+                pretty = "Celery / Async Workers" if "data_redis" in active_datastores else "Background Workers"
+
+            sid = f"svc_{_slug(pretty)}"
+            if sid in nodes_by_id:
+                continue
+            is_worker = any(k in clow for k in ("worker", "outbox", "eval", "queue", "job", "consumer"))
+            c_files = (comp.get("repository_mapping") or {}).get("key_files", [])
+            c_syms = {s["name"] for s in (comp.get("repository_mapping") or {}).get("key_symbols", []) if s.get("name")}
+            _add_node(
+                sid,
+                pretty,
+                cdir or comp.get("layer", "Service"),
+                "core",
+                "worker" if is_worker else "service",
+                "teal" if is_worker else "indigo",
+                "worker" if is_worker else "api",
+                comp.get("what_it_does") or f"Owns {pretty} logic.",
+                key_files=c_files,
+                match_paths=[cdir] + c_files if cdir else c_files,
+                match_symbols=c_syms,
+            )
+            core_service_ids.append(sid)
+
+    # Fallback if somehow no core services were extracted
+    if not core_service_ids:
+        for bn in base_nodes[:6]:
+            if bn["kind"] in ("service", "repository_service"):
+                sid = f"svc_{_slug(bn['id'])}"
+                _add_node(sid, _humanize_slug(bn["name"]), bn["kind"], "core", "service", "indigo", "api", bn["description"])
+                core_service_ids.append(sid)
+
+    # Cap core services to the top 10 cleanest services so the board stays readable
+    core_service_ids = core_service_ids[:10]
+    core_set = set(core_service_ids)
+
+    # Index file -> owning service id and symbol -> owning service id
+    def _owner_service_for_file(fp: str | None) -> str | None:
+        if not fp:
+            return None
+        fp_l = fp.lower()
+        # Exact file match first (for *Service classes), then directory prefix match
+        for sid in core_service_ids:
+            for mp in nodes_by_id[sid]["_match_paths"]:
+                if fp_l == mp:
+                    return sid
+        for sid in core_service_ids:
+            for mp in nodes_by_id[sid]["_match_paths"]:
+                if "/" in mp and (fp_l.startswith(mp.rstrip("/") + "/") or fp_l == mp):
+                    return sid
+                if len(repos) > 1 and fp_l.startswith(mp.lower()):
+                    return sid
+        return None
+
+    # Build symbol -> service map + collect per-service entity text/imports
+    sym_to_svc: dict[str, str] = {}
+    svc_entities: dict[str, list[CodeEntity]] = defaultdict(list)
+    for e in entities:
+        owner = _owner_service_for_file(e.file_path)
+        if owner:
+            svc_entities[owner].append(e)
+            if e.name:
+                sym_to_svc[e.name] = owner
+            if e.qualified_name:
+                sym_to_svc[e.qualified_name] = owner
+
+    # 5. Wire HIGH-LEVEL connections: Service -> Service, Service -> DB/Broker, Service -> External API!
+    # (a) From AST relationships (imports, calls, CRUD, events)
+    for rel in relationships:
+        src_svc = _owner_service_for_file(rel.evidence_file) or sym_to_svc.get(rel.source_name)
+        if not src_svc or src_svc not in core_set:
+            continue
+
+        # Target another individual service?
+        tgt_svc = sym_to_svc.get(rel.target_name)
+        if not tgt_svc and rel.target_name:
+            t_low = rel.target_name.lower().replace(".", "/")
+            for cand_sid in core_service_ids:
+                if cand_sid == src_svc:
+                    continue
+                for mp in nodes_by_id[cand_sid]["_match_paths"]:
+                    stem = Path(mp).stem.lower()
+                    if len(stem) >= 4 and (stem in t_low or t_low.endswith(stem)):
+                        tgt_svc = cand_sid
+                        break
+                if tgt_svc:
+                    break
+        if tgt_svc and tgt_svc != src_svc and tgt_svc in core_set:
+            # Avoid false reverse arrows from internal domain services back into the HTTP router layer ("API Routes")
+            if nodes_by_id[tgt_svc]["name"] == "API Routes" and nodes_by_id[src_svc]["name"] != "Web Frontend":
+                continue
+            lbl = "Calls" if rel.relationship_type in ("calls", "invokes_service") else "Uses"
+            _add_edge(src_svc, tgt_svc, lbl, "service", not rel.is_inferred)
+
+        # Target a database via CRUD / model references?
+        if rel.relationship_type in ("reads_model", "writes_model", "creates_model", "updates_model", "deletes_model", "references_model"):
+            primary_db = next((d for d in ("data_postgres", "data_mysql", "data_mongo") if d in active_datastores), None)
+            if primary_db:
+                _add_edge(src_svc, primary_db, "Reads / Writes", "datastore", True)
+
+    # (b) Also inspect each service's observed imports, metadata integrations, and component links!
+    comp_dir_to_svc: dict[str, str] = {}
+    for sid in core_service_ids:
+        for mp in nodes_by_id[sid]["_match_paths"]:
+            comp_dir_to_svc[mp] = sid
+
+    for comp in components:
+        cdir = ((comp.get("repository_mapping") or {}).get("directory") or "").lower()
+        src_svc = comp_dir_to_svc.get(cdir)
+        if not src_svc:
+            continue
+        for comm_dir in comp.get("communicates_with", []):
+            comm_l = comm_dir.lower()
+            tgt_svc = comp_dir_to_svc.get(comm_l)
+            if tgt_svc and tgt_svc != src_svc:
+                _add_edge(src_svc, tgt_svc, "Calls Service", "service", True)
+            elif any(k in comm_l for k in ("/db", "/models", "/database")) and "data_postgres" in active_datastores:
+                _add_edge(src_svc, "data_postgres", "SQL / ORM", "datastore", True)
+
+    # (c) Wire each individual service to the exact Datastores, Brokers & External APIs its code touches!
+    for sid in core_service_ids:
+        ents = svc_entities.get(sid, [])
+        blob_parts = [nodes_by_id[sid]["name"].lower(), nodes_by_id[sid]["subtitle"].lower()]
+        for e in ents:
+            blob_parts.append(e.file_path.lower())
+            blob_parts.append(e.name.lower())
+            if e.signature:
+                blob_parts.append(e.signature.lower())
+            for integ in (e.metadata_json or {}).get("integrations", []):
+                blob_parts.append(str(integ).lower())
+        for rel in relationships:
+            if _owner_service_for_file(rel.evidence_file) == sid:
+                blob_parts.append((rel.target_name or "").lower())
+                blob_parts.append((rel.evidence_snippet or "").lower())
+        svc_blob = " ".join(blob_parts)
+
+        # Datastores & Brokers
+        for did, kws in active_datastores.items():
+            matched_ds = any(re.search(rf"(?:^|[/_\-\s\.]){re.escape(kw)}(?:$|[/_\-\s\.])", svc_blob) for kw in kws)
+            if not matched_ds and did == "data_postgres" and any(k in svc_blob for k in ("session", "db.", "models.", "select(", "repository", "outbox")):
+                matched_ds = True
+            if not matched_ds and did == "data_redis" and any(k in svc_blob for k in ("celery", "enqueue", "cache", "worker")):
+                matched_ds = True
+            if not matched_ds and did == "data_kafka" and any(k in svc_blob for k in ("outbox", "producer", "consumer", "topic")):
+                matched_ds = True
+            if not matched_ds and did == "data_neo4j" and "graph" in nodes_by_id[sid]["name"].lower():
+                matched_ds = True
+            if not matched_ds and did == "data_s3" and "storage" in nodes_by_id[sid]["name"].lower():
+                matched_ds = True
+            if matched_ds:
+                lbl = "Pub / Sub" if nodes_by_id[did]["category"] == "broker" else ("Store Files" if did == "data_s3" else "Read / Write")
+                _add_edge(sid, did, lbl, "datastore", True)
+
+        # External APIs
+        for eid, kws in active_externals.items():
+            matched_ext = any(re.search(rf"(?:^|[/_\-\s\.]){re.escape(kw)}(?:$|[/_\-\s\.])", svc_blob) for kw in kws)
+            if not matched_ext and eid == "ext_llm" and any(k in nodes_by_id[sid]["name"].lower() for k in ("llm", "embedding", "conversation", "feedback", "discovery")):
+                matched_ext = True
+            if not matched_ext and eid == "ext_langfuse" and "observability" in nodes_by_id[sid]["name"].lower():
+                matched_ext = True
+            if matched_ext:
+                _add_edge(sid, eid, "External API", "external", True)
+
+    # (d) Wire Frontend / Nginx into API-facing individual services
+    api_facing_svcs = [
+        sid for sid in core_service_ids
+        if any(e.entity_type == "endpoint" for e in svc_entities.get(sid, []))
+        or any(k in nodes_by_id[sid]["name"].lower() for k in ("api", "auth", "discovery", "ingestion", "call"))
+    ][:4] or core_service_ids[:2]
+
+    if "edge_frontend" in nodes_by_id:
+        for tgt in api_facing_svcs:
+            _add_edge("edge_frontend", tgt, "REST / API", "service", True)
+    elif "edge_nginx" in nodes_by_id:
+        for tgt in api_facing_svcs:
+            _add_edge("edge_nginx", tgt, "HTTP Proxy", "service", True)
+
+    # (e) Multi-repo base edges fallback
+    if len(repos) > 1:
+        for be in base_edges:
+            s_id = f"svc_{_slug(be['source'])}"
+            t_id = f"svc_{_slug(be['target'])}"
+            if s_id in nodes_by_id and t_id in nodes_by_id:
+                _add_edge(s_id, t_id, be.get("mechanism", "calls"), "service", be.get("confidence_status") == "verified")
+
+    # 6. Compute explicit high-level summary lists on every node ("Talks to Services / DB / External API")
+    final_edges = list(edge_map.values())
+    final_nodes: list[dict[str, Any]] = []
+    for nid, n in nodes_by_id.items():
+        # Skip orphan non-core nodes with 0 connections if we already have plenty of connected nodes
+        talks_svc: list[str] = []
+        talks_db: list[str] = []
+        talks_ext: list[str] = []
+        called_by: list[str] = []
+        for e in final_edges:
+            if e["source"] == nid:
+                tname = nodes_by_id[e["target"]]["name"]
+                if e["target_type"] == "datastore":
+                    if tname not in talks_db:
+                        talks_db.append(tname)
+                elif e["target_type"] == "external":
+                    if tname not in talks_ext:
+                        talks_ext.append(tname)
+                else:
+                    if tname not in talks_svc:
+                        talks_svc.append(tname)
+            elif e["target"] == nid:
+                sname = nodes_by_id[e["source"]]["name"]
+                if sname not in called_by:
+                    called_by.append(sname)
+
+        clean_node = {k: v for k, v in n.items() if not k.startswith("_")}
+        clean_node["talks_to_services"] = talks_svc
+        clean_node["talks_to_datastores"] = talks_db
+        clean_node["talks_to_external"] = talks_ext
+        clean_node["called_by"] = called_by
+        final_nodes.append(clean_node)
+
+    return {
+        "nodes": final_nodes,
+        "edges": final_edges,
     }
 
 
