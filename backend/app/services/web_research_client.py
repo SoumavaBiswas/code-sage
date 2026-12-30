@@ -58,21 +58,23 @@ TIER1_REGULATOR_DOMAINS = (
     "sec.gov", "consumerfinance.gov", "federalreserve.gov", "fdic.gov", "occ.gov", "ftc.gov",
     "cms.gov", "fda.gov", "hhs.gov", "nih.gov", "cdc.gov", "hud.gov", "treasury.gov", "irs.gov",
     "justice.gov", "usdoj.gov", "bis.org", "imf.org", "oecd.org", "worldbank.org",
-    "rbi.org.in", "sebi.gov.in", "irdai.gov.in", "fca.org.uk", "bankofengland.co.uk",
-    "eba.europa.eu", "esma.europa.eu", "europa.eu", "who.int", "wto.org",
+    "rbi.org.in", "sebi.gov.in", "irdai.gov.in", "rera.gov.in", "mohua.gov.in", "nhb.org.in",
+    "fca.org.uk", "bankofengland.co.uk", "eba.europa.eu", "esma.europa.eu", "europa.eu",
+    "who.int", "wto.org", "unwto.org", "wcoomd.org",
 )
 TIER2_ASSOCIATION_DOMAINS = (
-    "nar.realtor", "realtor.org", "naic.org", "iii.org", "aba.com", "finra.org",
-    "ama-assn.org", "ahima.org", "aha.org", "iata.org", "gs1.org", "ahla.com",
-    "nrf.com", "cscmp.org", "iccwbo.org", "isda.org", "sifma.org", "mba.org",
+    "nar.realtor", "realtor.org", "rics.org", "credai.org", "nareb.com", "naic.org", "iii.org",
+    "aba.com", "finra.org", "ama-assn.org", "ahima.org", "aha.org", "iata.org", "gs1.org",
+    "ahla.com", "wttc.org", "hospitalitynet.org", "nrf.com", "cscmp.org", "iccwbo.org",
+    "isda.org", "sifma.org", "mba.org",
 )
 TIER3_STANDARDS_DOMAINS = (
     "hl7.org", "fhir.org", "iso.org", "w3.org", "ietf.org", "ifrs.org", "fasb.org",
     "nist.gov", "pcisecuritystandards.org", "reso.org", "openbanking.org.uk", "3gpp.org",
-    "ansi.org", "ieee.org", "oasis-open.org", "iana.org", "swift.com",
+    "ansi.org", "ieee.org", "oasis-open.org", "iana.org", "swift.com", "law.cornell.edu",
 )
 TIER5_REFERENCE_DOMAINS = (
-    "wikipedia.org", "investopedia.com", "britannica.com", "law.cornell.edu",
+    "wikipedia.org", "investopedia.com", "britannica.com",
     "hbr.org", "mckinsey.com", "corporatefinanceinstitute.com", "khanacademy.org",
 )
 
@@ -302,9 +304,12 @@ def _source_relevance_score(
             score += 4
         elif w in e_low:
             score += 2
-    # Slight authority boost ONLY when the source actually has topical relevance!
-    if score >= 6 and src.authority_rank <= 3:
-        score += 4
+    # Prefer authoritative Tier 1-4 industry/regulator/standards sources over generic references whenever topically relevant!
+    if score >= 6:
+        if src.authority_rank <= 2:
+            score += 10
+        elif src.authority_rank <= 4:
+            score += 6
     return score
 
 
@@ -572,7 +577,7 @@ class WebResearchClient:
                         "exintro": "1",
                         "exlimit": "max",
                         "inprop": "url",
-                        "ellimit": "15",
+                        "ellimit": "30",
                         "format": "json",
                     }
                 )
@@ -609,18 +614,21 @@ class WebResearchClient:
                         raw_u = ext.get("*") or ext.get("url") or ""
                         if raw_u.startswith("//"):
                             raw_u = "https:" + raw_u
-                        if raw_u.startswith(("http://", "https://")):
+                        if raw_u.startswith(("http://", "https://")) and not raw_u.lower().endswith((".pdf", ".zip", ".xml")):
                             _, _, ext_rank = classify_source_authority(raw_u)
-                            if ext_rank <= 3 and raw_u not in authoritative_ext_urls:
+                            if ext_rank <= 4 and raw_u not in authoritative_ext_urls:
                                 authoritative_ext_urls.append(raw_u)
                     if len(out) >= max_results:
                         break
 
-                for auth_url in authoritative_ext_urls[:2]:
+                fetched_auth = 0
+                for auth_url in authoritative_ext_urls[:4]:
                     fetched = self.fetch_page_excerpt(auth_url, timeout=3.5)
                     if fetched and is_relevant_business_source(fetched.title, fetched.excerpt, concept_name or query, domain_id=domain_id):
                         out.append(fetched)
-                        break
+                        fetched_auth += 1
+                        if fetched_auth >= 2:
+                            break
         except Exception:
             pass
         return out

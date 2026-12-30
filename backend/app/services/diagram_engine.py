@@ -191,9 +191,14 @@ def build_state_diagram(enum_entities: list[Any]) -> tuple[str | None, str | Non
 
 
 def build_sequence_diagram(
-    seq_edges: list[tuple[str, str, str]],
+    seq_edges: list[tuple[str, str, str] | dict[str, Any]],
+    *,
+    error_paths: list[dict[str, Any]] | None = None,
 ) -> str | None:
-    """Build a clean Mermaid `sequenceDiagram` from verified interaction triples (src, dst, label).
+    """Build a clean, rich Mermaid `sequenceDiagram` from verified interaction hops.
+
+    Supports both legacy `(src, dst, label)` tuples and structured edge dicts:
+      `{"source", "target", "label", "kind": "sync"|"async"|"persistence"|"external", "is_inferred": bool}`
 
     Uses deterministic keyword-safe participant IDs (`P0`, `P1`, ...) so function names like
     `create`, `destroy`, `end`, `loop`, `note`, `opt`, `box`, `link`, or `break` NEVER collide
@@ -201,6 +206,14 @@ def build_sequence_diagram(
     """
     if not seq_edges:
         return None
+
+    normalized: list[dict[str, Any]] = []
+    for item in seq_edges:
+        if isinstance(item, dict):
+            normalized.append(item)
+        else:
+            src, dst, lbl = item
+            normalized.append({"source": src, "target": dst, "label": lbl, "kind": "sync", "is_inferred": False})
 
     lines = ["sequenceDiagram"]
     id_map: dict[str, str] = {}
@@ -210,21 +223,50 @@ def build_sequence_diagram(
         if key not in id_map:
             pid = f"P{len(id_map)}"
             id_map[key] = pid
-            lbl = _safe_label(key, 30) or pid
+            lbl = _safe_label(key, 32) or pid
             lines.append(f"    participant {pid} as {lbl}")
         return id_map[key]
 
     # Register all participants in appearance order first
-    for src, dst, _ in seq_edges:
-        _get_pid(src)
-        _get_pid(dst)
+    for edge in normalized:
+        _get_pid(edge["source"])
+        _get_pid(edge["target"])
 
-    for idx, (src, dst, lbl) in enumerate(seq_edges):
-        arrow = "->>+" if idx == 0 else "->>"
-        lines.append(f"    {_get_pid(src)}{arrow}{_get_pid(dst)}: {_safe_label(lbl, 42)}")
+    for idx, edge in enumerate(normalized):
+        src_id = _get_pid(edge["source"])
+        dst_id = _get_pid(edge["target"])
+        kind = edge.get("kind", "sync")
+        is_inf = bool(edge.get("is_inferred", False))
+        raw_lbl = _safe_label(str(edge.get("label") or "calls"), 46)
+        if is_inf and "[inferred]" not in raw_lbl.lower():
+            raw_lbl = _safe_label(f"{raw_lbl} [inferred]", 52)
 
-    first_src, first_dst, _ = seq_edges[0]
-    lines.append(f"    {_get_pid(first_dst)}-->>-{_get_pid(first_src)}: Response / Result")
+        if idx == 0:
+            arrow = "->>+"
+        elif kind == "async":
+            arrow = "--)"  # Mermaid v11 dashed async open arrow!
+        elif is_inf:
+            arrow = "-->>"
+        else:
+            arrow = "->>"
+
+        lines.append(f"    {src_id}{arrow}{dst_id}: {raw_lbl}")
+
+    first_src_id = _get_pid(normalized[0]["source"])
+    first_dst_id = _get_pid(normalized[0]["target"])
+    ret_label = _safe_label(str(normalized[0].get("return_label") or "Response / Result"), 42)
+
+    if error_paths:
+        err_names = ", ".join(ep["name"] for ep in error_paths[:3] if ep.get("name"))
+        err_lbl = _safe_label(err_names or "Validation / Runtime Error", 44)
+        lines.append(f"    alt Error ({err_lbl})")
+        lines.append(f"        {first_dst_id}--x{first_src_id}: Error Response ({err_lbl})")
+        lines.append("    else Success")
+        lines.append(f"        {first_dst_id}-->>-{first_src_id}: {ret_label}")
+        lines.append("    end")
+    else:
+        lines.append(f"    {first_dst_id}-->>-{first_src_id}: {ret_label}")
+
     return "\n".join(lines)
 
 

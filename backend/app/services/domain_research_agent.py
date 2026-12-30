@@ -929,6 +929,65 @@ def run_autonomous_domain_research(
                 row.evidence_classification = ev_class
                 db.add(row)
 
+            # Cross-validate researched real-world definition against THIS project's entities, fields, relationships & workflows!
+            def_blob = f"{industry_knowledge['real_world_definition']} {industry_knowledge['real_world_workflow']} {' '.join(industry_knowledge['related_concepts'])}".lower()
+            def_tokens = {w for w in re.findall(r"[a-z]{4,}", def_blob)}
+
+            matched_fields: list[str] = []
+            if m_info:
+                for fld in (m_info.get("fields") or []):
+                    fld_words = [w for w in re.split(r"[_\-]+", fld.lower()) if len(w) >= 4]
+                    if any(w in def_tokens for w in fld_words) or fld.endswith("_id"):
+                        matched_fields.append(fld)
+
+            matched_relationships: list[str] = []
+            model_names_set = {mn.lower() for mn in cand["model_names"]}
+            if model_names_set:
+                for rel in relationships:
+                    if rel.relationship_type in ("references_model", "creates_record", "reads_record", "updates_record"):
+                        if rel.source_name.lower() in model_names_set or rel.target_name.lower() in model_names_set:
+                            edge_str = f"{rel.source_name} {rel.relationship_type.replace('_', ' ')} {rel.target_name}"
+                            if edge_str not in matched_relationships and len(matched_relationships) < 5:
+                                matched_relationships.append(edge_str)
+
+            corroborating_signals: list[str] = []
+            if m_info:
+                corroborating_signals.append(f"persistent_model:{m_info['name']}")
+            if matched_fields:
+                corroborating_signals.append(f"aligned_fields:{','.join(matched_fields[:4])}")
+            if matched_relationships:
+                corroborating_signals.append(f"entity_relationships:{len(matched_relationships)}")
+            if cand["workflow_names"]:
+                corroborating_signals.append(f"workflows:{','.join(cand['workflow_names'][:2])}")
+            if cand["docstrings"] or re.search(rf"\b{re.escape(term.lower())}\b", docs_text.lower()):
+                corroborating_signals.append("docs_or_docstring_evidence")
+
+            src_ranks = [int(s.get("authority_rank", 6)) for s in (industry_knowledge.get("sources") or []) if isinstance(s, dict)]
+            best_rank = min(src_ranks) if src_ranks else 6
+            has_auth_src = best_rank <= 4
+            if industry_knowledge.get("sources"):
+                corroborating_signals.append(f"external_source_tier_{best_rank}")
+
+            alignment_score = round(min(1.0, len(corroborating_signals) / 5.0), 2)
+            if len(corroborating_signals) >= 3 and industry_knowledge.get("sources"):
+                val_status = "validated_against_code"
+            elif len(corroborating_signals) >= 2:
+                val_status = "partially_aligned"
+            else:
+                val_status = "unverified_hypothesis"
+
+            domain_validation = {
+                "project_alignment_score": alignment_score,
+                "validation_status": val_status,
+                "evidence_count": len(corroborating_signals),
+                "corroborating_signals": corroborating_signals,
+                "matched_fields": matched_fields[:6],
+                "matched_relationships": matched_relationships[:5],
+                "matched_workflows": cand["workflow_names"][:4],
+                "best_authority_rank": best_rank,
+                "has_authoritative_source": has_auth_src,
+            }
+
             # Emit unified concept structure preserving backward-compatible top-level keys + explicit 3-layer sections!
             concepts_out.append(
                 {
@@ -938,6 +997,7 @@ def run_autonomous_domain_research(
                     "domain_id": industry_id,
                     "subdomain": hyp.get("subdomain"),
                     "definition_source": industry_knowledge["evidence_classification"],
+                    "domain_validation": domain_validation,
                     # Explicit 3-Layer Separation (Section 6)
                     "industry_knowledge": industry_knowledge,
                     "project_knowledge": {

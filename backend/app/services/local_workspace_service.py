@@ -310,6 +310,8 @@ def discover_local_repositories(root_path_str: str, max_depth: int = 4) -> dict[
             "file_count": len(files),
         }
 
+    root_gitignore = _load_gitignore(root) if (root / ".git").exists() else None
+
     for dirpath, dirnames, _filenames in os.walk(root):
         current = Path(dirpath).resolve()
         try:
@@ -331,7 +333,21 @@ def discover_local_repositories(root_path_str: str, max_depth: int = 4) -> dict[
             dirnames[:] = []
             continue
 
-        dirnames[:] = [d for d in sorted(dirnames) if d not in EXCLUDED_DIRS]
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in EXCLUDED_DIRS:
+                continue
+            sub_dir = (current / d).resolve()
+            # Respect parent repo's .gitignore (e.g. skip ignored runtime dirs like `data/repos/`) unless it's a declared submodule!
+            if root_gitignore and sub_dir not in known_submodules:
+                try:
+                    rel_dir = sub_dir.relative_to(root).as_posix() + "/"
+                    if root_gitignore.match_file(rel_dir):
+                        continue
+                except ValueError:
+                    pass
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
 
     # If the selected folder itself has source files even without .git, treat it as a single local folder repo
     if not discovered:

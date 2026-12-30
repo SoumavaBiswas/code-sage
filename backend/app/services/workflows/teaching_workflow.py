@@ -28,6 +28,10 @@ from app.models import (
 )
 from app.services.llm_gateway import call_llm_text, evaluate_response_quality
 from app.services.retrieval_service import get_valid_project_references, hybrid_retrieve_code
+from app.services.workflows.assessment_workflow import (
+    build_progressive_next_check,
+    detect_engineering_misconceptions,
+)
 
 
 class TeachingState(TypedDict, total=False):
@@ -199,6 +203,22 @@ def _synthesize_grounded_kt_response(
     callees = [r for r in rels if top_chunk and top_chunk.get("symbol_name") and r["source"] == top_chunk["symbol_name"]]
 
     sys_model = (project.architecture_summary or {}).get("system_model") or {}
+
+    # Genuine Adaptive KT: Detect & gently correct engineering misconceptions in the learner's message immediately!
+    if action_type in ("question", "confused", "explain_simpler", "connect_previous", "explain_domain"):
+        misconception = detect_engineering_misconceptions(
+            learner_text=user_message,
+            project_name=project.name,
+            sys_model=sys_model,
+            lesson_title=lesson_title,
+        )
+        if misconception:
+            return (
+                f"### Quick Mental-Model Clarification ({misconception['misconception_type'].replace('_', ' ').title()})\n\n"
+                f"{misconception['corrective_explanation']}\n\n"
+                f"**Analogy:** {misconception['analogy']}\n\n"
+                f"**Quick Check:** {misconception['follow_up_check']}"
+            )
 
     if action_type == "explain_domain":
         dom_intel = sys_model.get("domain_intelligence") or {}
@@ -483,7 +503,7 @@ def _synthesize_grounded_kt_response(
             "Would you like me to **trace the execution flow** from here or analyze **what happens if it fails**?"
         )
 
-    # Default Senior-Engineer KT answer — ULTRA-SIMPLE & CONCISE until user asks for more!
+    # Default Senior-Engineer KT answer — ADAPTIVE to learner mastery & concise until user asks for more!
     bp = sys_model.get("architecture_blueprint") or {}
     simple_steps = bp.get("simple_steps") or []
     q_low = user_message.lower()
@@ -491,11 +511,31 @@ def _synthesize_grounded_kt_response(
         k in q_low
         for k in ("how does", "explain", "overview", "step", "flow", "work", "architecture", "summary", "concise", "simple")
     )
-    if simple_steps and (asks_overview or not top_chunk or difficulty_mode == "beginner"):
+    understood_cnt = len(learner_memory.get("understood_concepts") or [])
+    needs_rev = learner_memory.get("needs_revision") or []
+    est_confidence = 0.82 if (difficulty_mode == "advanced" or understood_cnt >= 4) else (0.55 if difficulty_mode == "intermediate" else 0.35)
+    _, prog_check = build_progressive_next_check(
+        confidence=est_confidence,
+        project_name=project.name,
+        lesson_title=lesson_title,
+        sys_model=sys_model,
+    )
+
+    if simple_steps and (asks_overview or not top_chunk):
         numbered = "\n".join(f"{s['step']}. {s['summary']}" for s in simple_steps[:8])
+        adaptive_tail = ""
+        if needs_rev:
+            adaptive_tail = f"\n\n> **Revision focus:** Connecting back to `{needs_rev[0]}` from your revision queue."
+        elif difficulty_mode == "advanced":
+            workflows = sys_model.get("workflows") or []
+            err_wf = next((w for w in workflows if w.get("error_paths")), None)
+            if err_wf:
+                errs = ", ".join(e["name"] for e in err_wf["error_paths"][:3])
+                adaptive_tail = f"\n\n**Advanced Note:** Verified error branches in `{err_wf['name']}` include `{errs}` — ask **What if it fails?** to inspect blast radius."
         return (
-            f"{numbered}\n\n"
-            "*Want to go deeper on any step? Ask me to expand a step, show the actual code, or explain what happens if something fails.*"
+            f"{numbered}{adaptive_tail}\n\n"
+            f"**Check your mental model:** {prog_check['prompt']}\n\n"
+            "*Or ask me to expand any step, show the actual code, or explain failure cases.*"
         )
 
     # Focused concise answer when user asks about a specific symbol/component
@@ -662,7 +702,19 @@ def run_teaching_workflow(
             else ""
         )
         sys_model = (project.architecture_summary or {}).get("system_model") or {}
-        sys_summary_snippet = ""
+        detected_mis = detect_engineering_misconceptions(
+            learner_text=user_message,
+            project_name=project.name,
+            sys_model=sys_model,
+            lesson_title=lctx.get("title") or project.name,
+        )
+        misconception_prompt_hint = (
+            f"\nDETECTED LEARNER MISCONCEPTION ({detected_mis['misconception_type']}): {detected_mis['summary']}\n"
+            f"Address this directly and gently using project evidence before proceeding.\n"
+            if detected_mis
+            else ""
+        )
+        sys_summary_snippet = misconception_prompt_hint
         if sys_model:
             tech_names = [t["technology"] for t in (sys_model.get("technology_intelligence") or [])[:6]]
             pat_names = [p["pattern"] for p in (sys_model.get("design_patterns") or [])[:5]]

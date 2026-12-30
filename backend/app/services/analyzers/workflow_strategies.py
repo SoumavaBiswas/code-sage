@@ -1,4 +1,4 @@
-"""Pluggable Multi-Modal Workflow Discovery Strategies.
+"""Pluggable Multi-Modal Workflow Discovery & Deep Sequence Reconstruction.
 
 Discovers authentic end-to-end execution workflows for ANY kind of software system:
 1. HTTP / GraphQL / gRPC API Workflows (web backends, microservices, monoliths)
@@ -7,13 +7,17 @@ Discovers authentic end-to-end execution workflows for ANY kind of software syst
 4. Frontend UI User Journey Flows (Pages/Routes -> Hooks/Stores -> API Clients)
 5. CLI Command & Core Public Entrypoint Flows (CLIs, SDKs, Libraries)
 
-New workflow strategies can be registered via `register_workflow_strategy(...)`.
+Accuracy Principles:
+- Filters pure DTO/Response/utility noise into data-exchange labels instead of fake participants.
+- Separates raised exception/error types into explicit Mermaid `alt Error (...)` branches.
+- Traverses multi-hop call chains (`Endpoint -> Service -> Method -> Persistence / Async Queue / External API`).
+- Explicitly distinguishes Verified Static/AST behavior from Static Inference on every hop.
 """
 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from pathlib import Path
 from typing import Any, Callable
 
 from app.models import CodeEntity, CodeRelationship
@@ -25,6 +29,40 @@ WorkflowDiscoveryStrategy = Callable[
 ]
 
 _WORKFLOW_STRATEGIES: list[tuple[int, WorkflowDiscoveryStrategy]] = []
+
+# Pure utility / logging / config helpers that clutter diagrams without adding architectural insight
+_UTILITY_NOISE_NAMES = {
+    "utc_now", "utcnow", "get_settings", "configure_logging", "get_logger", "logger",
+    "get_db", "get_current_user", "dict", "list", "str", "int", "float", "bool",
+    "Path", "UUID", "datetime", "timedelta", "timezone", "isinstance", "len",
+}
+_ASYNC_DISPATCH_HINTS = (
+    "enqueue", "delay", "apply_async", "publish", "dispatch", "send_task", "produce",
+    "emit_event", "background_task", "add_task", "outbox",
+)
+_PERSISTENCE_METHOD_HINTS = (
+    ("create", "INSERT"),
+    ("insert", "INSERT"),
+    ("add_", "INSERT"),
+    ("save", "UPSERT"),
+    ("upsert", "UPSERT"),
+    ("update", "UPDATE"),
+    ("mark_", "UPDATE"),
+    ("delete", "DELETE"),
+    ("remove", "DELETE"),
+    ("get_by_", "SELECT"),
+    ("get_for_", "SELECT"),
+    ("find_", "SELECT"),
+    ("list_", "SELECT"),
+    ("fetch_", "SELECT"),
+    ("query", "SELECT"),
+)
+_EXTERNAL_ADAPTER_HINTS = (
+    "adapter", "client", "gateway", "exotel", "twilio", "whatsapp", "gupshup",
+    "openai", "gemini", "mistral", "anthropic", "litellm", "stt", "tts",
+    "transcribe", "synthesize", "stripe", "s3", "put_bytes", "get_storage", "storage",
+    "neo4j", "chroma", "qdrant", "langfuse", "webhook",
+)
 
 
 def register_workflow_strategy(priority: int = 50):
@@ -39,6 +77,96 @@ def _slug(raw: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:80] or "workflow"
 
 
+def _is_error_symbol(name: str, entity: CodeEntity | None) -> bool:
+    if re.search(r"(Error|Exception|Fault)$", name):
+        return True
+    if entity and (entity.metadata_json or {}).get("classification") == "error_type":
+        return True
+    return False
+
+
+def _is_dto_or_schema_symbol(name: str, entity: CodeEntity | None) -> bool:
+    if re.search(r"(Response|Request|DTO|Schema|Result|Payload|Params|Query|Input|Output|Profile|Summary)$", name):
+        return True
+    if entity and (entity.metadata_json or {}).get("classification") in ("api_schema", "frontend_type"):
+        return True
+    return False
+
+
+def _is_utility_noise(name: str) -> bool:
+    low = name.lower()
+    return name in _UTILITY_NOISE_NAMES or low in ("get_settings", "utc_now", "configure_logging", "_serialize_job", "get_db", "close")
+
+
+def _participant_label_for_entity(entity: CodeEntity, anchor_name: str) -> str:
+    """Group methods under their owning class/module so sequence diagrams stay architectural (not 15 raw helper names)."""
+    if entity.name == anchor_name:
+        return entity.name
+    if entity.entity_type == "method" and entity.qualified_name and "." in entity.qualified_name:
+        owner = entity.qualified_name.split(".")[-2]
+        if owner and len(owner) >= 3:
+            return owner
+    # For standalone service/repo functions, group by owning file stem if it's a clearly named service/repo/adapter
+    stem = Path(entity.file_path).stem
+    if entity.entity_type == "function" and any(k in stem.lower() for k in ("service", "repo", "repository", "adapter", "client", "storage", "outbox", "worker", "manager", "gateway", "graph", "embed")):
+        parts = [w.upper() if w.lower() in ("llm", "stt", "tts", "api", "s3", "db") else w.capitalize() for w in re.split(r"[_\-]+", stem) if w]
+        if parts:
+            return "".join(parts)
+    return entity.name
+
+
+def _classify_hop_behavior(
+    rel: CodeRelationship,
+    target_name: str,
+    target_entity: CodeEntity | None,
+    domain_model_names: set[str],
+) -> tuple[str, str, str]:
+    """Return `(boundary, seq_kind, descriptive_label)` for a single call/data/event hop."""
+    rtype = rel.relationship_type
+    tlow = target_name.lower()
+    fpath_low = (target_entity.file_path.lower() if target_entity else (rel.evidence_file or "").lower())
+
+    # 1. Explicit ORM / DB persistence operations
+    if rtype in ("creates_record", "reads_record", "updates_record", "deletes_record"):
+        sql_verb = {
+            "creates_record": "INSERT",
+            "reads_record": "SELECT",
+            "updates_record": "UPDATE",
+            "deletes_record": "DELETE",
+        }[rtype]
+        return "persistence", "persistence", f"{sql_verb} {target_name}"
+
+    if target_name in domain_model_names:
+        return "persistence", "persistence", f"DB access {target_name}"
+
+    # 2. Explicit Event / Message Broker async boundaries
+    if rtype in ("produces_event", "consumes_event"):
+        verb = "async publish" if rtype == "produces_event" else "async consume"
+        return "async_event", "async", f"{verb} {target_name}"
+
+    if any(h in tlow for h in _ASYNC_DISPATCH_HINTS):
+        return "async_event", "async", f"async {target_name}()"
+
+    # 3. External API / Adapter / Storage / Vector DB calls
+    if any(h in tlow or h in fpath_low for h in _EXTERNAL_ADAPTER_HINTS):
+        return "external_io", "external", f"{target_name}()"
+
+    # 4. Repository / DAO persistence helper methods (e.g. get_by_hash_for_user, update_status, create)
+    for prefix, sql_verb in _PERSISTENCE_METHOD_HINTS:
+        if tlow == prefix.rstrip("_") or tlow.startswith(prefix):
+            if any(seg in fpath_low for seg in ("repo", "repository", "db", "model", "store", "dao", "service", "memory")):
+                return "persistence", "persistence", f"{sql_verb} via {target_name}()"
+
+    # 5. UI / Data Pipeline / Normal Synchronous Domain Call
+    if target_entity and target_entity.entity_type in ("ui_hook", "ui_component"):
+        return "ui_state", "sync", f"invoke {target_name}()"
+    if target_entity and target_entity.entity_type in ("pipeline", "ml_model"):
+        return "pipeline_stage", "sync", f"run {target_name}()"
+    if rtype == "imports":
+        return "service_logic", "sync", f"uses {target_name}"
+    return "service_logic", "sync", f"{target_name}()"
+
+
 def _trace_from_anchor(
     anchor: CodeEntity,
     workflow_kind: str,
@@ -48,10 +176,47 @@ def _trace_from_anchor(
     entities_by_name: dict[str, list[CodeEntity]],
     outgoing_rels: dict[str, list[CodeRelationship]],
     domain_model_names: set[str],
-    max_stages: int = 7,
+    max_stages: int = 9,
 ) -> dict[str, Any]:
-    """Generic graph traversal from any anchor entity (endpoint, consumer, pipeline, UI page, CLI)."""
-    seq_edges: list[tuple[str, str, str]] = [(trigger_actor, anchor.name, workflow_label[:30])]
+    """Deep multi-hop workflow traversal separating happy path, persistence, async boundaries,
+    external calls, data payloads, error paths, and verified vs statically inferred hops.
+    """
+    return_payload_name: str | None = None
+    request_payload_name: str | None = None
+    error_paths: list[dict[str, Any]] = []
+    seen_errors: set[str] = set()
+
+    # Check immediate outgoing DTOs / Errors on the anchor to enrich request/return & error branches
+    for r0 in outgoing_rels.get(anchor.name, []):
+        t0 = r0.target_name
+        e0 = (entities_by_name.get(t0) or [None])[0]
+        if _is_error_symbol(t0, e0) and t0 not in seen_errors:
+            seen_errors.add(t0)
+            error_paths.append(
+                {
+                    "name": t0,
+                    "raised_in": anchor.name,
+                    "file_path": r0.evidence_file or anchor.file_path,
+                    "line": r0.evidence_line or anchor.start_line,
+                }
+            )
+        elif _is_dto_or_schema_symbol(t0, e0):
+            if any(k in t0.lower() for k in ("response", "result", "dto", "output", "profile")):
+                return_payload_name = return_payload_name or t0
+            elif any(k in t0.lower() for k in ("request", "input", "payload", "params")):
+                request_payload_name = request_payload_name or t0
+
+    entry_lbl = f"{workflow_label} ({request_payload_name})" if request_payload_name else workflow_label
+    seq_edges: list[dict[str, Any]] = [
+        {
+            "source": trigger_actor,
+            "target": anchor.name,
+            "label": entry_lbl[:46],
+            "kind": "async" if workflow_kind == "event_async" else "sync",
+            "is_inferred": False,
+            "return_label": f"Return {return_payload_name}" if return_payload_name else "Response / Result",
+        }
+    ]
     stages: list[dict[str, Any]] = [
         {
             "stage": 1,
@@ -59,13 +224,18 @@ def _trace_from_anchor(
             "file_path": anchor.file_path,
             "line": anchor.start_line,
             "boundary": f"{workflow_kind}_entry",
+            "evidence_type": "verified_ast",
             "action": (anchor.docstring.splitlines()[0] if anchor.docstring else scenario_text),
         }
     ]
-    visited = {anchor.name}
-    frontier = [(anchor.name, 1)]
+
+    visited_symbols = {anchor.name}
+    seen_seq_pairs: set[tuple[str, str, str]] = set()
+    frontier: list[tuple[str, str, int]] = [(anchor.name, anchor.name, 1)]  # (symbol_name, participant_name, depth)
     persistence_ops: list[str] = []
     async_boundaries: list[str] = []
+    external_calls: list[str] = []
+    data_exchanges: list[str] = [p for p in (request_payload_name, return_payload_name) if p]
 
     allowed_rels = (
         "api_invokes", "calls", "creates_record", "reads_record", "updates_record",
@@ -73,73 +243,115 @@ def _trace_from_anchor(
     )
 
     while frontier and len(stages) < max_stages:
-        curr, depth = frontier.pop(0)
-        if depth > 2:
+        curr_sym, curr_participant, depth = frontier.pop(0)
+        if depth > 3:
             continue
-        rels = outgoing_rels.get(curr, [])
-        # Prioritize direct behavioral edges over raw module imports
-        rels_sorted = sorted(rels, key=lambda r: 1 if r.relationship_type == "imports" else 0)
+        rels = outgoing_rels.get(curr_sym, [])
+        # Prioritize behavioral edges (CRUD/events/calls) over static imports; prefer non-inferred first
+        rels_sorted = sorted(
+            rels,
+            key=lambda r: (
+                1 if r.relationship_type == "imports" else 0,
+                1 if r.is_inferred else 0,
+                0 if r.relationship_type in ("creates_record", "reads_record", "updates_record", "produces_event") else 1,
+            ),
+        )
         for rel in rels_sorted:
+            if len(stages) >= max_stages:
+                break
             if rel.relationship_type not in allowed_rels:
                 continue
-            if rel.relationship_type == "imports" and len(stages) >= 4:
+            if rel.relationship_type == "imports" and (depth > 1 or len(stages) >= 5):
                 continue
+
             tgt = rel.target_name
-            if tgt in visited or tgt == curr:
+            if not tgt or tgt == curr_sym or _is_utility_noise(tgt):
                 continue
+
             t_ents = entities_by_name.get(tgt, [])
-            if not t_ents and tgt not in domain_model_names and rel.relationship_type not in ("produces_event", "consumes_event"):
+            te = t_ents[0] if t_ents else None
+
+            # Capture error/exception branches instead of drawing them as happy-path participants!
+            if _is_error_symbol(tgt, te):
+                if tgt not in seen_errors:
+                    seen_errors.add(tgt)
+                    error_paths.append(
+                        {
+                            "name": tgt,
+                            "raised_in": curr_sym,
+                            "file_path": rel.evidence_file or (te.file_path if te else anchor.file_path),
+                            "line": rel.evidence_line or 1,
+                        }
+                    )
                 continue
-            visited.add(tgt)
-            if rel.relationship_type in ("creates_record", "reads_record", "updates_record", "deletes_record"):
-                verb = rel.relationship_type.replace("_record", "")
-                persistence_ops.append(f"{verb} `{tgt}`")
-                seq_edges.append((curr, tgt, verb))
-                stages.append(
+
+            # Capture DTO/Request/Response schemas as data exchanges rather than separate actors!
+            if _is_dto_or_schema_symbol(tgt, te):
+                if tgt not in data_exchanges:
+                    data_exchanges.append(tgt)
+                if not return_payload_name and any(k in tgt.lower() for k in ("response", "result", "dto")):
+                    return_payload_name = tgt
+                    seq_edges[0]["return_label"] = f"Return {tgt}"
+                continue
+
+            if tgt in visited_symbols:
+                continue
+            if not te and tgt not in domain_model_names and rel.relationship_type not in ("produces_event", "consumes_event"):
+                continue
+
+            visited_symbols.add(tgt)
+            boundary, seq_kind, hop_lbl = _classify_hop_behavior(rel, tgt, te, domain_model_names)
+            is_inf = bool(rel.is_inferred or rel.relationship_type == "imports")
+            ev_type = "inferred_static" if is_inf else "verified_ast"
+
+            if boundary == "persistence":
+                target_actor = f"DB ({tgt})" if tgt in domain_model_names else (_participant_label_for_entity(te, anchor.name) if te else f"DB ({tgt})")
+                persistence_ops.append(hop_lbl)
+            elif boundary == "async_event":
+                target_actor = f"AsyncQueue ({tgt})" if rel.relationship_type in ("produces_event", "consumes_event") else "AsyncWorker / Queue"
+                async_boundaries.append(f"{tgt} ({'inferred' if is_inf else 'verified'})")
+            elif boundary == "external_io":
+                target_actor = _participant_label_for_entity(te, anchor.name) if te else tgt
+                external_calls.append(f"{target_actor}.{tgt}" if target_actor != tgt else tgt)
+            else:
+                target_actor = _participant_label_for_entity(te, anchor.name) if te else tgt
+
+            # Avoid duplicate self-arrows when grouped to same participant unless meaningful method call
+            edge_sig = (curr_participant, target_actor, hop_lbl)
+            if edge_sig not in seen_seq_pairs:
+                seen_seq_pairs.add(edge_sig)
+                seq_edges.append(
                     {
-                        "stage": len(stages) + 1,
-                        "component": tgt,
-                        "file_path": t_ents[0].file_path if t_ents else (rel.evidence_file or anchor.file_path),
-                        "line": t_ents[0].start_line if t_ents else (rel.evidence_line or 1),
-                        "boundary": "persistence",
-                        "action": f"{rel.relationship_type.replace('_', ' ').capitalize()} `{tgt}`.",
+                        "source": curr_participant,
+                        "target": target_actor,
+                        "label": hop_lbl,
+                        "kind": seq_kind,
+                        "is_inferred": is_inf,
                     }
                 )
-            elif rel.relationship_type in ("produces_event", "consumes_event"):
-                async_boundaries.append(tgt)
-                action_verb = "publish" if rel.relationship_type == "produces_event" else "consume"
-                seq_edges.append((curr, f"Event_{tgt}", f"{action_verb} {tgt}"))
-                stages.append(
-                    {
-                        "stage": len(stages) + 1,
-                        "component": f"Event:{tgt}",
-                        "file_path": rel.evidence_file or anchor.file_path,
-                        "line": rel.evidence_line or 1,
-                        "boundary": "async_event",
-                        "action": f"{'Publishes' if action_verb == 'publish' else 'Consumes'} asynchronous event `{tgt}`.",
-                    }
-                )
-            elif t_ents:
-                te = t_ents[0]
-                edge_lbl = "uses" if rel.relationship_type == "imports" else "calls"
-                seq_edges.append((curr, te.name, edge_lbl))
-                stages.append(
-                    {
-                        "stage": len(stages) + 1,
-                        "component": te.name,
-                        "file_path": te.file_path,
-                        "line": te.start_line,
-                        "boundary": "ui_state" if te.entity_type in ("ui_hook", "ui_component") else (
-                            "pipeline_stage" if te.entity_type in ("pipeline", "ml_model") else "service_logic"
-                        ),
-                        "action": (
-                            te.docstring.splitlines()[0]
-                            if te.docstring
-                            else f"Executes `{te.name}` in `{te.file_path}`."
-                        ),
-                    }
-                )
-                frontier.append((te.name, depth + 1))
+
+            stages.append(
+                {
+                    "stage": len(stages) + 1,
+                    "component": f"{target_actor}.{tgt}" if (te and target_actor != tgt and te.entity_type in ("method", "function")) else target_actor,
+                    "file_path": te.file_path if te else (rel.evidence_file or anchor.file_path),
+                    "line": te.start_line if te else (rel.evidence_line or 1),
+                    "boundary": boundary,
+                    "evidence_type": ev_type,
+                    "action": (
+                        te.docstring.splitlines()[0]
+                        if (te and te.docstring)
+                        else f"{hop_lbl} ({'statically inferred' if is_inf else 'verified AST call'})."
+                    ),
+                }
+            )
+
+            # Continue multi-hop traversal into service classes & domain functions (skip terminal DB models)
+            if te and boundary not in ("async_event",) and tgt not in domain_model_names:
+                frontier.append((te.name, target_actor, depth + 1))
+
+    verified_count = sum(1 for st in stages if st.get("evidence_type") == "verified_ast")
+    inferred_count = sum(1 for st in stages if st.get("evidence_type") != "verified_ast")
 
     return {
         "id": _slug(f"{workflow_kind}-{workflow_label}"),
@@ -148,9 +360,20 @@ def _trace_from_anchor(
         "initiating_component": f"{anchor.name} ({anchor.file_path}:L{anchor.start_line})",
         "business_scenario": anchor.docstring.splitlines()[0] if anchor.docstring else scenario_text,
         "stages": stages,
-        "persistence_ops": persistence_ops,
-        "async_boundaries": async_boundaries,
-        "sequence_mermaid": build_sequence_diagram(seq_edges),
+        "persistence_ops": list(dict.fromkeys(persistence_ops)),
+        "async_boundaries": list(dict.fromkeys(async_boundaries)),
+        "external_calls": list(dict.fromkeys(external_calls)),
+        "data_exchanges": list(dict.fromkeys(data_exchanges)),
+        "error_paths": error_paths[:6],
+        "evidence_summary": {
+            "verified_static_steps": verified_count,
+            "inferred_static_steps": inferred_count,
+            "has_async_boundary": bool(async_boundaries),
+            "has_persistence": bool(persistence_ops),
+            "has_error_paths": bool(error_paths),
+            "runtime_note": "Derived from static AST call/CRUD/decorator analysis; dynamic runtime dispatch and middleware hooks require runtime tracing to verify.",
+        },
+        "sequence_mermaid": build_sequence_diagram(seq_edges, error_paths=error_paths),
     }
 
 
@@ -232,7 +455,6 @@ def discover_data_ml_pipeline_workflows(
 ) -> list[dict[str, Any]]:
     pipelines = [e for e in entities if e.entity_type in ("pipeline", "ml_model")]
     if not pipelines:
-        # Also detect pipeline/training orchestration functions by structural path
         pipelines = [
             e for e in entities
             if e.entity_type in ("function", "class")
@@ -310,7 +532,6 @@ def discover_cli_and_entrypoint_workflows(
     kind = "cli_command"
     actor = "DeveloperCLI"
     if not anchors:
-        # Fallback for libraries / general codebases with no API, event, pipeline, or UI routes
         candidates = [
             e for e in entities
             if e.entity_type in ("function", "method", "class")
@@ -353,7 +574,6 @@ def discover_project_workflows(
     seen_ids: set[str] = set()
 
     for _, strategy in _WORKFLOW_STRATEGIES:
-        # Only run generic fallback strategy if specialized strategies produced < 2 workflows
         if strategy is discover_cli_and_entrypoint_workflows and len(discovered) >= 2:
             if not any(e.entity_type == "cli_command" for e in entities):
                 continue

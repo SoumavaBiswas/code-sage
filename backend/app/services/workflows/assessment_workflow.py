@@ -36,9 +36,212 @@ class AssessmentState(TypedDict, total=False):
     score: float
     feedback: str
     identified_misunderstanding: str | None
+    misconception_type: str | None
     simpler_example: str | None
     updated_mastery: dict[str, Any]
+    mastery_tier: str
+    progressive_next_check: dict[str, Any] | None
     next_recommendation: str
+
+
+def detect_engineering_misconceptions(
+    *,
+    learner_text: str,
+    project_name: str,
+    sys_model: dict[str, Any],
+    lesson_title: str = "",
+) -> dict[str, Any] | None:
+    """Detect concrete software-architecture, deployment-boundary, async, data-ownership, or domain misconceptions.
+
+    Grounded strictly in the connected project's verified System Knowledge Model—zero repo hardcoding.
+    Returns `None` if no misconception is detected, otherwise:
+      `{misconception_type, summary, corrective_explanation, analogy, follow_up_check}`
+    """
+    text = (learner_text or "").strip()
+    low = text.lower()
+    if len(low) < 8:
+        return None
+
+    scg = ((sys_model or {}).get("service_map") or {}).get("service_communication_graph") or {}
+    boundaries = scg.get("deployment_boundaries") or {}
+    scg_nodes = scg.get("nodes") or []
+    dom_intel = (sys_model or {}).get("domain_intelligence") or {}
+    dom_industry = dom_intel.get("industry") or {}
+    dom_concepts = dom_intel.get("concepts") or []
+    workflows = (sys_model or {}).get("workflows") or []
+
+    # 1. Module vs Independently Deployed Microservice Confusion
+    if not boundaries.get("is_multi_service_deployment") and any(
+        k in low for k in ("microservice", "separate service", "separate container", "own container", "over http between", "network call between")
+    ):
+        in_proc_modules = [
+            n for n in scg_nodes
+            if n.get("boundary_category") in ("application_module", "internal_component")
+        ]
+        mentioned = next((n for n in in_proc_modules if n["name"].lower() in low or n["name"].lower().replace(" ", "") in low.replace(" ", "")), None)
+        if mentioned or any(k in low for k in ("module", "service", "auth", "chat", "document", "call", "ingestion", "discovery")):
+            target_name = mentioned["name"] if mentioned else "these backend modules"
+            parent_lbl = (mentioned.get("parent_deployed_service") if mentioned else boundaries.get("primary_backend_label") or "the single backend application").replace("`", "")
+            return {
+                "misconception_type": "module_vs_microservice",
+                "summary": f"Confused in-process module `{target_name}` with an independently deployed microservice.",
+                "corrective_explanation": (
+                    f"Good catch to pause here! In **{project_name}**, `{target_name}` is **NOT** a separate microservice or separate container — "
+                    f"it is an **in-process application module** running inside **{parent_lbl}** (verified via `{boundaries.get('evidence_source', 'static analysis')}`). "
+                    "Calls between modules inside that same process happen directly in memory (function/method calls), not over HTTP network hops."
+                ),
+                "analogy": (
+                    "Think of departments inside one office building: walking down the hallway to ask Accounting a question (in-process module call) "
+                    "is very different from shipping a package across the city to a separate branch office (microservice network call)."
+                ),
+                "follow_up_check": (
+                    f"Since `{target_name}` runs inside **{parent_lbl}**, what happens to other modules in that same process if it crashes or needs a redeploy?"
+                ),
+            }
+
+    # 2. External Business Domain vs Software/Tech Terminology Confusion
+    ind_id = str(dom_industry.get("primary_domain_id") or "ambiguous")
+    ind_name = str(dom_industry.get("primary_domain") or "")
+    if ind_id not in ("ambiguous", "ai_dev_platform", "developer_tools") and dom_concepts:
+        software_conflations = {
+            "agent": ("ai agent", "llm agent", "autonomous agent", "software agent", "chatbot agent"),
+            "broker": ("kafka broker", "message broker", "rabbitmq broker", "event broker"),
+            "developer": ("software developer", "programmer", "coder", "engineer"),
+            "guest": ("unauthenticated user", "anonymous user", "guest login"),
+            "policy": ("security policy", "cors policy", "iam policy", "retry policy"),
+        }
+        for dc in dom_concepts:
+            term_l = str(dc.get("term", "")).lower()
+            bad_phrases = software_conflations.get(term_l, ())
+            if term_l in low and any(bp in low for bp in bad_phrases):
+                rw = (dc.get("industry_knowledge") or {}).get("real_world_definition") or dc.get("real_world_meaning", "")
+                app_rep = (dc.get("project_knowledge") or {}).get("application_representation") or dc.get("application_representation", "")
+                return {
+                    "misconception_type": "domain_vs_software_term",
+                    "summary": f"Confused external {ind_name} term `{dc['term']}` with a software/infrastructure concept.",
+                    "corrective_explanation": (
+                        f"Easy trap! Even though **{project_name}** uses modern software/AI tooling internally, "
+                        f"its business domain is **{ind_name}**. Here, **`{dc['term']}`** refers to the real-world industry concept — NOT the software homonym.\n\n"
+                        f"- **Real-world meaning:** {rw[:220]}\n"
+                        f"- **In `{project_name}`:** {app_rep[:200]}"
+                    ),
+                    "analogy": f"Just like a 'table' means furniture in a restaurant app rather than a SQL table, `{dc['term']}` here belongs to **{ind_name}**.",
+                    "follow_up_check": f"In your own words, what real-world role does `{dc['term']}` play in **{ind_name}**, and how does `{project_name}` store it?",
+                }
+
+    # 3. Synchronous vs Asynchronous Boundary Confusion
+    async_wfs = [w for w in workflows if w.get("async_boundaries")]
+    if async_wfs and any(k in low for k in ("synchronously", "blocks the http", "waits for the worker", "runs inside the api request", "waits until finished")):
+        wf0 = async_wfs[0]
+        ab = ", ".join(wf0.get("async_boundaries", [])[:2])
+        return {
+            "misconception_type": "sync_vs_async",
+            "summary": f"Assumed async workflow `{wf0['name']}` executes synchronously inside the HTTP request.",
+            "corrective_explanation": (
+                f"In **{project_name}**, `{wf0['name']}` crosses a verified **asynchronous boundary** (`{ab}`). "
+                "The API handler validates input, persists initial state, and enqueues work so the client gets a fast response — "
+                "the background worker finishes the slow/retryable work independently."
+            ),
+            "analogy": (
+                "It's like placing a coffee order at a counter: the cashier takes payment and prints a ticket immediately (sync API), "
+                "while the barista makes the drink off the ticket rail (async worker)."
+            ),
+            "follow_up_check": "If the background worker is paused for 5 minutes while requests arrive, what happens to the queued work?",
+        }
+
+    # 4. Data Ownership / Frontend-to-DB Layer Confusion
+    if any(k in low for k in ("frontend writes directly", "react writes directly", "browser queries postgres", "ui directly updates the database", "frontend connects directly to postgres")):
+        return {
+            "misconception_type": "data_ownership_confusion",
+            "summary": "Attributed direct database persistence to the frontend UI layer.",
+            "corrective_explanation": (
+                f"In **{project_name}**, the frontend UI never connects directly to the database. "
+                "The frontend sends authenticated HTTP/REST requests to backend API handlers, which validate business rules and persist state."
+            ),
+            "analogy": "A customer in a bank doesn't walk into the vault to edit the ledger — they hand a request to the teller, who verifies identity and updates the ledger.",
+            "follow_up_check": "Which backend module validates the incoming request before writing to the database?",
+        }
+
+    # 5. Failure Propagation Blindness
+    if any(k in low for k in ("nothing happens", "silently ignored", "always succeeds", "automatically fixes itself", "no impact")):
+        err_wfs = [w for w in workflows if w.get("error_paths")]
+        err_note = (
+            f"Verified error paths such as `{', '.join(e['name'] for e in err_wfs[0]['error_paths'][:3])}` exist in `{err_wfs[0]['name']}`."
+            if err_wfs
+            else "Downstream failures propagate back along call boundaries unless explicit retries, timeouts, or outbox recovery are implemented."
+        )
+        return {
+            "misconception_type": "failure_handling_confusion",
+            "summary": "Underestimated downstream failure propagation and partial-state impact.",
+            "corrective_explanation": (
+                f"Production dependencies fail in real life! In **{project_name}**, {err_note} "
+                "Always check whether a DB transaction rolls back cleanly and whether retries/idempotency exist."
+            ),
+            "analogy": "If the payment terminal loses internet mid-checkout, the cashier shouldn't mark the order paid without confirming settlement.",
+            "follow_up_check": "If an external API call fails right after a database record is created, what state should that record end up in?",
+        }
+
+    # 6. Programming Syntax Instead of System Behavior
+    if any(k in low for k in ("def keyword", "python syntax", "for loop", "it is a variable", "object oriented syntax", "type hint")):
+        return {
+            "misconception_type": "syntax_not_system",
+            "summary": "Focused on programming-language syntax rather than system architecture and workflow behavior.",
+            "corrective_explanation": (
+                f"Let's zoom up from code syntax to **system behavior** in **{project_name}**: "
+                f"for `{lesson_title or project_name}`, focus on what business action triggers this flow, which module owns the state change, and what breaks downstream."
+            ),
+            "analogy": "Instead of describing what ink a blueprint uses, describe which rooms connect and which walls bear load.",
+            "follow_up_check": "What real-world trigger starts this flow, and which module owns the resulting state update?",
+        }
+
+    return None
+
+
+def build_progressive_next_check(
+    *,
+    confidence: float,
+    project_name: str,
+    lesson_title: str,
+    sys_model: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Generate a mastery-calibrated progressive next knowledge check (Tier 1 -> Tier 2 -> Tier 3)."""
+    scg = ((sys_model or {}).get("service_map") or {}).get("service_communication_graph") or {}
+    boundaries = scg.get("deployment_boundaries") or {}
+    workflows = (sys_model or {}).get("workflows") or []
+    wf0 = workflows[0] if workflows else None
+
+    if confidence < 0.45:
+        tier = "tier_1_foundational"
+        mods = (boundaries.get("application_modules") or boundaries.get("deployed_services") or [lesson_title])[:3]
+        return tier, {
+            "tier": tier,
+            "difficulty": "foundational",
+            "prompt": (
+                f"Foundational Check: In {project_name}, distinguish what is deployed separately ({', '.join((boundaries.get('deployed_services') or ['Backend'])[:2])}) "
+                f"from in-process modules ({', '.join(mods)}). Which module owns the core responsibility of '{lesson_title}'?"
+            ),
+        }
+    if confidence < 0.78:
+        tier = "tier_2_applied_trace"
+        wf_name = wf0["name"] if wf0 else lesson_title
+        return tier, {
+            "tier": tier,
+            "difficulty": "applied",
+            "prompt": (
+                f"Applied Trace Check: Trace `{wf_name}` in {project_name} from incoming trigger to persistence/async handoff — "
+                "which step runs synchronously and which step (if any) crosses an async or external boundary?"
+            ),
+        }
+    tier = "tier_3_failure_and_impact"
+    wf_name = wf0["name"] if wf0 else lesson_title
+    return tier, {
+        "tier": tier,
+        "difficulty": "advanced",
+        "prompt": (
+            f"Senior Engineering Check: If a new mandatory field or downstream timeout occurs inside `{wf_name}` in {project_name}, "
+            "what is the exact blast radius across modules, persisted models, error paths, and tests?"
+        ),
+    }
 
 
 def generate_lesson_quiz(
@@ -269,6 +472,15 @@ def run_assessment_workflow(
     def evaluate_answer(state: AssessmentState) -> AssessmentState:
         ans = state["user_answer"].strip()
         expected = question.correct_answer.strip()
+        sys_model = (project.architecture_summary or {}).get("system_model") or {}
+
+        # Always run targeted engineering misconception detection FIRST!
+        misconception = detect_engineering_misconceptions(
+            learner_text=ans,
+            project_name=project.name,
+            sys_model=sys_model,
+            lesson_title=lesson.title if lesson else project.name,
+        )
 
         if question.options:
             is_correct = ans.lower() == expected.lower()
@@ -279,6 +491,7 @@ def run_assessment_workflow(
                     "score": 1.0,
                     "feedback": f"Exactly right! {question.explanation}",
                     "identified_misunderstanding": None,
+                    "misconception_type": None,
                     "simpler_example": None,
                 }
             analogy = (lesson.content_json or {}).get("analogy") if lesson else None
@@ -286,8 +499,24 @@ def run_assessment_workflow(
                 "is_correct": False,
                 "score": 0.0,
                 "feedback": f"Not quite—you chose '{ans}', whereas in {project.name} the verified answer is '{expected}'. {question.explanation}",
-                "identified_misunderstanding": f"Mixed up component ownership/behavior between '{ans}' and '{expected}' in {lesson.title if lesson else project.name}.",
-                "simpler_example": analogy or f"Picture the workflow step by step: `{expected}` owns this specific handoff.",
+                "identified_misunderstanding": (
+                    misconception["summary"]
+                    if misconception
+                    else f"Mixed up component ownership/behavior between '{ans}' and '{expected}' in {lesson.title if lesson else project.name}."
+                ),
+                "misconception_type": misconception["misconception_type"] if misconception else "ownership_mismatch",
+                "simpler_example": (misconception["analogy"] if misconception else analogy) or f"Picture the workflow step by step: `{expected}` owns this specific handoff.",
+            }
+
+        # If a concrete engineering misconception was detected in an open-ended answer, address it directly!
+        if misconception:
+            return {
+                "is_correct": False,
+                "score": 0.2,
+                "feedback": f"{misconception['corrective_explanation']}\n\n**Next check:** {misconception['follow_up_check']}",
+                "identified_misunderstanding": misconception["summary"],
+                "misconception_type": misconception["misconception_type"],
+                "simpler_example": misconception["analogy"],
             }
 
         # Open-ended conceptual evaluation (execution_flow, predict_behavior, debug_workflow, change_impact, explain)
@@ -349,9 +578,19 @@ def run_assessment_workflow(
 
     def update_mastery_sm2(state: AssessmentState) -> AssessmentState:
         now = datetime.now(timezone.utc)
+        sys_model = (project.architecture_summary or {}).get("system_model") or {}
         if not question.concept_id:
+            est_conf = 0.75 if state["is_correct"] else 0.25
+            tier, next_chk = build_progressive_next_check(
+                confidence=est_conf,
+                project_name=project.name,
+                lesson_title=lesson.title if lesson else project.name,
+                sys_model=sys_model,
+            )
             return {
-                "updated_mastery": {"status": "understood" if state["is_correct"] else "needs_revision"},
+                "updated_mastery": {"status": "understood" if state["is_correct"] else "needs_revision", "confidence": est_conf},
+                "mastery_tier": tier,
+                "progressive_next_check": next_chk,
                 "next_recommendation": "Ready for the next onboarding module." if state["is_correct"] else "Trace the workflow again with the Senior Engineer Tutor.",
             }
 
@@ -401,6 +640,12 @@ def run_assessment_workflow(
         mastery.next_review_at = now + timedelta(days=mastery.review_interval_days)
         db.flush()
 
+        tier, next_chk = build_progressive_next_check(
+            confidence=mastery.confidence,
+            project_name=project.name,
+            lesson_title=lesson.title if lesson else project.name,
+            sys_model=sys_model,
+        )
         return {
             "updated_mastery": {
                 "project_id": project.id,
@@ -413,6 +658,8 @@ def run_assessment_workflow(
                 "total_questions": mastery.total_questions,
                 "next_review_at": mastery.next_review_at.isoformat() if mastery.next_review_at else None,
             },
+            "mastery_tier": tier,
+            "progressive_next_check": next_chk,
             "next_recommendation": next_rec,
         }
 
@@ -450,7 +697,10 @@ def run_assessment_workflow(
         "explanation": question.explanation,
         "feedback": attempt.feedback,
         "identified_misunderstanding": attempt.identified_misunderstanding,
+        "misconception_type": final_state.get("misconception_type"),
         "simpler_example": attempt.simpler_example,
         "updated_mastery": final_state.get("updated_mastery", {}),
+        "mastery_tier": final_state.get("mastery_tier"),
+        "progressive_next_check": final_state.get("progressive_next_check"),
         "next_recommendation": final_state.get("next_recommendation", ""),
     }

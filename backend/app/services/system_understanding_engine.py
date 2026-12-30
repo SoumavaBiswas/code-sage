@@ -34,6 +34,7 @@ from app.services.analyzers.archetypes import SystemArchetype, classify_system_a
 from app.services.analyzers.architecture_blueprint import build_architecture_blueprint
 from app.services.analyzers.domain_intelligence import build_domain_intelligence
 from app.services.analyzers.org_topology import build_organization_topology
+from app.services.analyzers.semantic_validator import validate_system_semantics
 from app.services.analyzers.tech_catalog import build_technology_profile
 from app.services.analyzers.workflow_strategies import discover_project_workflows
 from app.services.diagram_engine import (
@@ -2192,6 +2193,14 @@ def build_system_knowledge_model(
         domain_intelligence=domain_intelligence,
     )
 
+    semantic_validation = validate_system_semantics(
+        domain_intelligence=domain_intelligence,
+        service_map=service_map,
+        design_patterns=design_patterns,
+        workflows=workflows,
+        infra=infra,
+    )
+
     return {
         "system_archetype": archetype.to_dict(),
         "architecture_style": archetype.display_label,
@@ -2208,6 +2217,7 @@ def build_system_knowledge_model(
         "technology_intelligence": tech_intel,
         "design_patterns": design_patterns,
         "workflows": workflows,
+        "semantic_validation": semantic_validation,
         "domain_models": domain_models,
         "operational_models": operational_models,
         "infrastructure_summary": {
